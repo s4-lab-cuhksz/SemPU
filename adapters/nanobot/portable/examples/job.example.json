@@ -1,0 +1,26 @@
+{
+  "solver_image": "sha256:a8c3c24b1099b9eef81f2ecd5ba80e5bbd7b1c4f9368a69140e3632c9d9d74f8",
+  "solver_python": "/installed-agent/nanobot-venv/bin/python",
+  "timeout_seconds": 120,
+  "verification": {
+    "image": "sha256:a8c3c24b1099b9eef81f2ecd5ba80e5bbd7b1c4f9368a69140e3632c9d9d74f8",
+    "timeout_seconds": 10,
+    "recipes": {
+      "whole": {"sources":[], "required":[], "generated":[], "stages":[["check", ["/usr/local/bin/python", "-I", "-B", "-c", "assert 2 + 2 == 4"]]]}
+    }
+  },
+  "cell": {
+    "task": "offline-example",
+    "arm": "sp",
+    "instruction": "Reply briefly for this local transport smoke test.",
+    "frontier_version": "codex-offer-component-readiness-v3",
+    "offer_predictor": "fixed_positive",
+    "offer_response_policy": "forced_parallel",
+    "max_sp_children": 2,
+    "component_profiles": [],
+    "focused_checks": {},
+    "contract_paths": [],
+    "pinned_readiness_inputs": {},
+    "public": {"inputs": [], "outputs": [], "writes": []}
+  }
+}

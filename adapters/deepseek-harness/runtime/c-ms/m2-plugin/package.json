@@ -1,0 +1,10 @@
+{
+  "name": "@local/dsh-semserve-m2",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "SemServe writable branch isolation, patch integration and root verification in DSH.",
+  "exports": { ".": "./index.js", "./locale/*.json":"./locale/*.json", "./icon":"./icon.svg" },
+  "files": ["index.js", "controller.js", "team.js", "host-evidence.js", "host-tools.js", "host-notice.js", "workspace.js", "operations.js", "merge.js", "sandbox-client.mjs", "terminal.js", "cordis.patch.yml", "locale/*.json", "icon.svg"],
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

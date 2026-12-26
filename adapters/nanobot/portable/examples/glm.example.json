@@ -1,0 +1,22 @@
+{
+  "model": "glm-5.3",
+  "endpoint": "https://open.bigmodel.cn/api/paas/v4/chat/completions",
+  "response_model_aliases": [],
+  "mode_fields": {
+    "thinking": {
+      "type": "enabled"
+    },
+    "reasoning_effort": "low"
+  },
+  "max_output_field": "max_tokens",
+  "omit_sampling_fields": true,
+  "context_window_tokens": 128000,
+  "max_output_tokens": 16384,
+  "http_slots": 4,
+  "max_usd_per_task": 3,
+  "rates_usd_per_million": {
+    "cache": 0,
+    "input": 0,
+    "output": 0
+  }
+}

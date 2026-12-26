@@ -1,0 +1,5 @@
+# Preserve historical file bytes, including two mixed-ending JS files.
+/runtime/c-ms/** -text -whitespace
+/runtime/mp-n/** -text -whitespace
+/desktop-plugin/** text eol=lf
+/gateways/** text eol=lf

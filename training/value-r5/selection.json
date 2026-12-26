@@ -1,0 +1,36 @@
+{
+  "selected_checkpoint": "checkpoint-105",
+  "selected_epoch": 3,
+  "selected_step": 105,
+  "rule": [
+    "validation_positive_f1",
+    "validation_positive_recall",
+    "negative_false_positive_rate",
+    "earlier_step"
+  ],
+  "validation_records": 43,
+  "validation_metrics": {
+    "tp": 8,
+    "fp": 34,
+    "tn": 1,
+    "fn": 0,
+    "invalid": 0,
+    "invalid_negative": 0,
+    "total": 43,
+    "positive": 8,
+    "negative": 35,
+    "accuracy": 0.20930232558139536,
+    "precision": 0.19047619047619047,
+    "recall": 1.0,
+    "f1": 0.32,
+    "false_positive_rate": 0.9714285714285714,
+    "format_valid_rate": 1.0
+  },
+  "selected_presentations": 840,
+  "selected_unique_frontiers": 392,
+  "full_schedule_presentations": 2240,
+  "full_schedule_unique_frontiers": 448,
+  "source_training_script_sha256": "8bffa91ed859f31c367459184270e48494d65de80d495126e85124a20eee59a4",
+  "source_training_config_sha256": "2a93740ee5b33f2461a9ba974e6e9fb7539a35683a39e007fb6fea953e1c5abd",
+  "adapter_sha256": "1168b889428cca809fd7eb075fd07485a2272fdbaff51bd0fc1590ea2ef6e1f7"
+}

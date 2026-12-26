@@ -1,0 +1,5 @@
+- insert:
+    - id: semserve-shadow
+      name: '@local/dsh-semserve-shadow'
+      config:
+        mode: 'off'

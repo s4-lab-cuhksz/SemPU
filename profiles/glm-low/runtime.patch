@@ -1,0 +1,1141 @@
+diff --git a/src/sempu/frontend/business_history_projection.py b/src/sempu/frontend/business_history_projection.py
+new file mode 100644
+--- /dev/null
++++ b/src/sempu/frontend/business_history_projection.py
+@@ -0,0 +1,97 @@
++"""Read-only business projection; the Runtime ledger remains authoritative."""
++from __future__ import annotations
++
++import copy
++from dataclasses import replace
++import hashlib
++import json
++
++VERSION = "closed-report-history.v1"
++REPORT = "report_frontier_state"
++REPORT_PROMPTS = ("Runtime requires one bounded semantic commit", "Before continuing, call report_frontier_state")
++
++
++def project_messages(messages):
++    """Fold superseded, balanced report groups; retain latest report and feedback.
++
++    Mixed business/control responses, plans, Offers, incomplete protocol groups,
++    business tool results, task text and ordinary prose are never folded.
++    """
++    groups = []
++    for i, message in enumerate(messages):
++        calls = message.get("tool_calls") or []
++        if message.get("role") != "assistant" or not calls:
++            continue
++        if any(c.get("function", {}).get("name") != REPORT for c in calls):
++            continue
++        ids = {c.get("id") for c in calls}
++        if None in ids or len(ids) != len(calls):
++            continue
++        found = []
++        for j in range(i + 1, len(messages)):
++            following = messages[j]
++            if following.get("role") == "assistant":
++                break
++            if following.get("role") == "tool" and following.get("tool_call_id") in ids:
++                found.append(j)
++        if len(found) != len(ids) or {messages[j].get("tool_call_id") for j in found} != ids:
++            continue
++        accepted = False
++        for j in found:
++            try:
++                value = json.loads(messages[j].get("content", ""))
++                accepted |= value.get("ok") is True and value.get("accepted") is True
++            except (TypeError, ValueError, AttributeError):
++                pass
++        groups.append((i, found, accepted))
++    accepted = [i for i, _, ok in groups if ok]
++    if not accepted:
++        return list(messages), {"version": VERSION, "folded_reports": 0}
++    latest_accepted = max(accepted)
++    removed = set()
++    retained_prose = {}
++    count = 0
++    for i, results, _ in groups:
++        if i >= latest_accepted:
++            continue
++        removed.update([i, *results])
++        count += 1
++        # Keep any useful natural-language content from the control response.
++        if messages[i].get("content"):
++            retained_prose[i] = {"role": "assistant", "content": copy.deepcopy(messages[i]["content"])}
++        if i and messages[i - 1].get("role") == "user":
++            content = messages[i - 1].get("content")
++            if isinstance(content, str) and content.startswith(REPORT_PROMPTS):
++                removed.add(i - 1)
++    if not removed:
++        return list(messages), {"version": VERSION, "folded_reports": 0}
++    old = [messages[i] for i in sorted(removed)]
++    sha = hashlib.sha256(json.dumps(old, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
++    receipt = {"role": "user", "content": (
++        "[RUNTIME_CLOSED_REPORT_HISTORY] " + json.dumps({"version": VERSION,
++        "meaning": "Earlier report exchanges were superseded by the retained accepted report. "
++                   "This receipt grants no tool permission and establishes no task completion. "
++                   "Use the retained current report, plan, Offer and unresolved feedback."}, sort_keys=True))}
++    projected = []
++    first = min(removed)
++    for i, message in enumerate(messages):
++        if i == first:
++            projected.append(receipt)
++        if i in retained_prose:
++            projected.append(retained_prose[i])
++        if i not in removed:
++            projected.append(message)
++    return projected, {"version": VERSION, "folded_reports": count, "archive_sha256": sha}
++
++
++def business_request(runtime, state, schemas):
++    if schemas and {s.get("function", {}).get("name") for s in schemas} == {REPORT}:
++        return state
++    messages, audit = project_messages(state.messages)
++    if not audit["folded_reports"]:
++        return state
++    audit.update(scope_id=state.scope_id, step=state.step,
++                 original_chars=len(json.dumps(state.messages, ensure_ascii=False)),
++                 projected_chars=len(json.dumps(messages, ensure_ascii=False)))
++    runtime.tracer.emit("business_history_projected", **audit)
++    return replace(state, messages=messages)
+diff --git a/src/sempu/verification/g1_branch_checks.py b/src/sempu/verification/g1_branch_checks.py
+--- a/src/sempu/verification/g1_branch_checks.py
++++ b/src/sempu/verification/g1_branch_checks.py
+@@ -141,6 +141,7 @@
+         self.lock = threading.RLock()
+         self.owned = set()
+         self.inputs = {}
++        self.verification_reads = set()
+         self.root_versions = {}
+ 
+     def sync(self):
+@@ -250,6 +251,8 @@
+     Real-input checks always retain the full dependency/version scope.
+     """
+     tracked = checks.tracked_paths(paths, targets, inputs)
++    from sempu.verification.g1_verification_proof import verification_targets
++    tracked.update(verification_targets(_mirror(checks.root, checks.branch_id, checks.attempt_id), paths, inputs))
+     contract = {}
+     for key in ("_runtime_implementation_contract", "_runtime_frontier_contract"):
+         contract.update(inputs.get(key) or {})
+@@ -266,6 +269,7 @@
+     mirror = _mirror(runtime.validation_workspace, runtime.branch_id, runtime.attempt_id)
+     mirror.owned.update(runtime.required_artifact_paths)
+     mirror.inputs = runtime.branch_inputs
++    mirror.verification_reads.update(runtime.allowed_input_refs)
+     for key in ("_runtime_implementation_contract", "_runtime_frontier_contract"):
+         mirror.owned.update((runtime.branch_inputs.get(key) or {}).get("write_set") or [])
+     shell = getattr(runtime.tools, "_tools", {}).get("shell")
+@@ -357,7 +361,7 @@
+         shutil.rmtree(mirror.path)
+ 
+ 
+-def complete_g1(checks, result, *, call_id, paths, targets, inputs, execute, emit):
++def _complete_g1_uncached(checks, result, *, call_id, paths, targets, inputs, execute, emit):
+     if not enabled():
+         return None
+     result = copy.deepcopy(result)
+@@ -378,17 +382,20 @@
+                         next_action="Use shell to write ordinary unittest to " + TEST_PATH + "; call the actual owned implementation, assert a visible-contract business result, then deliver again. Do not import a self-check SDK or write fixtures in shared outputs.")
+         tracked = checks.tracked_paths(paths, targets, inputs)
+         from sempu.verification.branch_test_delivery import source_versions, component_entries
++        from sempu.verification.g1_verification_proof import verification_targets
++        candidate_targets = verification_targets(mirror, paths, inputs)
++        tracked.update(candidate_targets)
+         all_versions = source_versions(checks.root, tracked)
+         fixture_tracked = freshness_paths(checks, paths, targets, inputs)
+         versions = source_versions(checks.root, fixture_tracked)
+         test_hash = _digest(script)
+         checks.scope = (tuple(paths), tuple(targets), copy.deepcopy(inputs))
+-        checked_sources = [name for name in paths if name.endswith(".py")]
++        checked_sources = candidate_targets
+         if any(_digest(mirror.path/name) != versions.get(name) for name in checked_sources):
+             return dict(result, ok=False, completion_accepted=False, status="TEST_SETUP_ERROR",
+                         error="Private candidate source differs from delivered source; commit the owned correction before checking")
+         command = shlex.join([sys.executable, "-B", "-P", str(Path(__file__).resolve()), "_unit",
+-                              str(mirror.path), TEST_PATH, json.dumps(sorted(mirror.owned))])
++                              str(mirror.path), TEST_PATH, json.dumps(candidate_targets)])
+         started = time.time()
+         outcome = mirror.run(command, timeout=30, export=False)
+         markers = [line[len(MARKER):] for line in outcome.get("output", "").splitlines() if line.startswith(MARKER)]
+@@ -402,7 +409,7 @@
+         elif versions != after:
+             receipt.update(status="SOURCE_VERSION_CONFLICT", error="Candidate source or declared input changed during the check; rerun on the current version")
+         proof = dict(receipt, passed=passed, source_sha256=versions, test_sha256=test_hash,
+-                     source_version_matches=versions == after, branch_id=checks.branch_id,
++                     source_version_matches=versions == after, verification_targets=candidate_targets, branch_id=checks.branch_id,
+                      private_source_version_matches=private_sources_match,
+                      attempt_id=checks.attempt_id, seconds=time.time()-started,
+                      isolation="landlock_private_workspace", real_input_validation="pending",
+@@ -417,7 +424,13 @@
+         tested = [TEST_PATH]
+         focused = [proof]
+         for target in targets:
+-            check = mirror.run(shlex.join(["python3", "-B", target]), timeout=30, export=False)
++            from sempu.verification.g1_verification_proof import required_command
++            try:
++                command = required_command(mirror.path, target)
++            except (ValueError, OSError) as exc:
++                return dict(result, ok=False, completion_accepted=False, error="branch_test_target_invalid",
++                            details=str(exc), next_action="Ask the parent to correct the declared verification target; do not weaken candidate assertions.")
++            check = mirror.run(command, timeout=30, export=False)
+             extra = dict(target=target, passed=check.get("ok") is True, returncode=check.get("returncode"), output=check.get("output", "")[-2400:], isolation="landlock_private_workspace")
+             focused.append(extra)
+             emit("g1_branch_required_check_completed", tool_call_id=call_id, **extra)
+@@ -458,6 +471,12 @@
+         return result
+ 
+ 
++def complete_g1(checks, result, *, call_id, paths, targets, inputs, execute, emit):
++    from sempu.verification.g1_verification_proof import complete
++    return complete(checks, result, call_id=call_id, paths=paths, targets=targets,
++                    inputs=inputs, execute=execute, emit=emit, uncached=_complete_g1_uncached)
++
++
+ if __name__ == "__main__":
+     if sys.argv[1] == "_landlock":
+         _launcher(sys.argv[2], sys.argv[3])
+diff --git a/src/sempu/verification/g1_verification_proof.py b/src/sempu/verification/g1_verification_proof.py
+new file mode 100644
+--- /dev/null
++++ b/src/sempu/verification/g1_verification_proof.py
+@@ -0,0 +1,98 @@
++"""Verification targets are distinct from write ownership; successful proofs are versioned."""
++from __future__ import annotations
++import copy
++import hashlib
++import json
++from pathlib import Path
++import shlex
++import sys
++
++
++def required_command(root, target):
++    """Bind a declared Python check path or argv to the existing shell policy."""
++    from sempu.verification.g1_branch_checks import _safe
++    # A literal file path keeps its original invocation semantics.
++    if isinstance(target,str) and _safe(root,target).is_file():
++        return shlex.join(['python3','-B',target])
++    argv=shlex.split(target)
++    if not argv or argv[0] not in {'python','python3'}:
++        raise ValueError('Required check must name an existing Python file or Python argv')
++    script=next((v for v in argv[1:] if not v.startswith('-')),None)
++    if script is None or not _safe(root,script).is_file() or not script.endswith('.py'):
++        raise ValueError('Required check argv has no existing workspace Python script')
++    if any(v in {'-c','-m'} for v in argv[1:argv.index(script)]):
++        raise ValueError('Required check must bind an explicit workspace script')
++    return shlex.join(argv)
++
++VERSION = "g1-targets-proof.v1"
++
++
++def private_manifest(mirror):
++    from sempu.verification.g1_branch_checks import _digest
++    return {p.relative_to(mirror.path).as_posix(): _digest(p)
++            for p in (mirror.path / ".semserve/g1_checks").rglob("*")
++            if p.is_file() and not p.is_symlink() and "tmp" not in p.relative_to(mirror.path).parts
++            and not p.name.startswith("command-") and "__pycache__" not in p.parts}
++
++
++def verification_targets(mirror, paths, inputs):
++    from sempu.verification.g1_branch_checks import _safe
++    names = set(paths) | set(getattr(mirror, "verification_reads", ()))
++    for key in ("_runtime_implementation_contract", "_runtime_frontier_contract"):
++        names.update((inputs.get(key) or {}).get("read_set") or [])
++    targets = []
++    for name in sorted(names):
++        if isinstance(name, str) and name.endswith(".py") and not name.startswith(".semserve/"):
++            path = _safe(mirror.root, name)
++            if path.is_file():
++                targets.append(name)
++    return targets
++
++
++def complete(checks, result, *, call_id, paths, targets, inputs, execute, emit, uncached):
++    from sempu.verification.g1_branch_checks import _mirror, _digest, _tree, TEST_PATH, enabled
++    if not enabled() or result.get("ok") is not True:
++        return uncached(checks, result, call_id=call_id, paths=paths, targets=targets,
++                        inputs=inputs, execute=execute, emit=emit)
++    mirror = _mirror(checks.root, checks.branch_id, checks.attempt_id)
++    with mirror.lock:
++        mirror.owned.update(paths)
++        mirror.inputs = inputs
++        mirror.sync()
++        candidates = verification_targets(mirror, paths, inputs)
++        if not candidates:
++            return dict(result, ok=False, completion_accepted=False, status="TEST_SETUP_ERROR",
++                        error="verification_target_missing", verification_targets=[],
++                        next_action="The branch has no existing declared Python verification target. "
++                        "Ask the parent to bind a candidate module through input_refs/read_set or owned source. "
++                        "Write ownership is unchanged; rewriting assertions cannot repair a missing target binding.")
++        script = mirror.path / TEST_PATH
++        # Conservative dependency scope: the whole current private workspace,
++        # plus private tests/fixtures. No dependency discovery heuristics.
++        versions = _tree(mirror.path)
++        private = private_manifest(mirror)
++        runner = {name: _digest(Path(__file__).with_name(name))
++                  for name in ("g1_branch_checks.py", "g1_verification_proof.py", "branch_test_delivery.py")}
++        runner['python_version']=sys.version
++        key = "g1-proof:" + hashlib.sha256(json.dumps([VERSION, checks.branch_id,
++            checks.attempt_id, sorted(paths), list(targets), inputs, candidates,
++            versions, private, runner, result.get("sha256")], sort_keys=True).encode()).hexdigest()
++        cached = copy.deepcopy(checks.cache.get(key))
++        if cached is not None:
++            cached.update(files=copy.deepcopy(result.get("files")), sha256=copy.deepcopy(result.get("sha256")))
++            for proof in cached.get("runtime_focused_checks", []):
++                proof.update(reused=True, seconds=0.0)
++            token = hashlib.sha256((call_id + key).encode()).hexdigest()
++            cached["runtime_test_receipt_id"] = token
++            checks.attested.add(token)
++            emit("g1_branch_check_proof_reused", tool_call_id=call_id, branch_id=checks.branch_id,
++                 attempt_id=checks.attempt_id, proof_key=key, verification_targets=candidates,
++                 source_sha256=versions, test_sha256=_digest(script), reused=True)
++            return cached
++        got = uncached(checks, result, call_id=call_id, paths=paths, targets=targets,
++                       inputs=inputs, execute=execute, emit=emit)
++        # A test/required check that mutates any dependency cannot seed the cache.
++        if (got.get("completion_accepted") is True and got.get("tests_passed") is True
++                and _tree(mirror.path) == versions and private_manifest(mirror) == private):
++            checks.cache[key] = copy.deepcopy(got)
++        return got
+diff --git a/src/sempu/frontend/handshake_batching.py b/src/sempu/frontend/handshake_batching.py
+new file mode 100644
+--- /dev/null
++++ b/src/sempu/frontend/handshake_batching.py
+@@ -0,0 +1,206 @@
++"""Bound control requests, never the authoritative tool/evidence ledger.
++
++Ordinary observations are coalesced. Dependencies, Join and business failures
++remain request boundaries. After the discovery budget, their real receipts
++still reach the business model and retained candidates are revalidated normally.
++No task names, contract filenames, provider credentials or DAG templates here.
++"""
++from dataclasses import dataclass, field
++import json
++import os
++
++
++CONTROL = {'report_frontier_state', 'choose_execution_mode_v2',
++           'choose_execution_mode', 'spawn_subtasks'}
++WRITES = {'write_file', 'write_file_chunk', 'edit_file', 'apply_patch'}
++CRITICAL = {'new_dependency_evidence', 'business_failure_feedback',
++            'root_semantic_join_committed', 'post_join_watched_output_materialized',
++            'g1_before_first_business_write', 'shared_contract_materialized'}
++
++
++def normalized(path):
++    text = str(path or '').replace('\\', '/')
++    if text.startswith('/workspace/'):
++        text = text[len('/workspace/'):]
++    while text.startswith('./'):
++        text = text[2:]
++    return text.lstrip('/')
++
++
++def overlaps(a, b):
++    a, b = normalized(a).rstrip('/'), normalized(b).rstrip('/')
++    return bool(a and b and (a == b or a.startswith(b+'/') or b.startswith(a+'/')))
++
++
++def failed(value):
++    if isinstance(value, dict):
++        if any(value.get(k) for k in ('deferred', 'not_executed', 'duplicate_in_same_turn',
++                                     'duplicate_no_new_evidence', 'duplicate_tool_circuit_breaker')):
++            return False
++        if (value.get('ok') is False or value.get('tests_passed') is False
++                or value.get('passed') is False or value.get('returncode', 0) not in (0, None)):
++            return True
++        return any(failed(v) for v in value.values() if isinstance(v, (dict, list)))
++    return isinstance(value, list) and any(failed(v) for v in value)
++
++
++@dataclass
++class HandshakeBudget:
++    max_requests: int = 6
++    ordinary_requests: int = 2
++    batch_size: int = 6
++    per_generation: int = 2
++    requests: int = 0
++    ordinary_used: int = 0
++    buffered_batches: int = 0
++    generation_requests: dict = field(default_factory=dict)
++    counted_request_ids: set = field(default_factory=set)
++    seen_dependencies: set = field(default_factory=set)
++    pending_failure: bool = False
++    pending_dependency: bool = False
++    notices: set = field(default_factory=set)
++
++    def allowed(self, reason, generation=None):
++        if self.requests >= self.max_requests:
++            return False
++        if generation is not None and self.generation_requests.get(generation, 0) >= self.per_generation:
++            return False
++        return reason in CRITICAL or self.ordinary_used < self.ordinary_requests
++
++    def count(self, request_id, generation, reason):
++        if request_id in self.counted_request_ids:
++            return
++        if not self.allowed(reason, generation):
++            raise RuntimeError('handshake budget admission must precede provider dispatch')
++        self.counted_request_ids.add(request_id)
++        self.requests += 1
++        self.generation_requests[generation] = self.generation_requests.get(generation, 0)+1
++        if reason not in CRITICAL:
++            self.ordinary_used += 1
++        self.buffered_batches = 0
++
++
++class HandshakeBatchingMixin:
++    def _hb_enabled(self):
++        return os.environ.get('SEMSERVE_HANDSHAKE_BATCHING') == '1' and self.depth == 0
++
++    def _hb_budget(self, state):
++        # State belongs to the task, survives C4, E1 and generation changes,
++        # and is detached by the existing deepcopy for speculative previews.
++        budget = getattr(state, '_handshake_budget', None)
++        if budget is None:
++            budget = HandshakeBudget()
++            state._handshake_budget = budget
++        return budget
++
++    def _hb_emit(self, event, state, **data):
++        budget = self._hb_budget(state)
++        self.tracer.emit(event, scope_id=self.scope_id, task_id=state.task_id,
++            step=state.step, generation=state.v2_frontier_handshake_generation,
++            requests=budget.requests, max_requests=budget.max_requests,
++            ordinary_used=budget.ordinary_used, buffered_batches=budget.buffered_batches, **data)
++
++    def _hb_notice(self, state, reason):
++        budget = self._hb_budget(state)
++        # One explicit transition per exhausted boundary type, not per tool.
++        if reason in budget.notices:
++            return
++        budget.notices.add(reason)
++        state.messages.append({'role': 'user', 'content':
++            '[RUNTIME_HANDSHAKE_BUDGET] '+json.dumps({
++                'mode': 'business', 'reason': reason,
++                'instruction': 'The bounded frontier-discovery budget for this task is closed. '
++                  'All original tool receipts and execution facts remain valid. Continue the '
++                  'unfinished task with the exposed business tools. Examine the latest failure '
++                  'or Join receipts and repair or integrate as needed. Do not report again '
++                  'without a new Runtime authorization. No branch or successful check is '
++                  'implied by closing this control request.'}, sort_keys=True)})
++
++    def _hb_reason_for_batch(self, state, calls, results):
++        if not self._hb_enabled():
++            return ''
++        budget = self._hb_budget(state)
++        business = [(c, r) for c, r in zip(calls, results) if c.name not in CONTROL]
++        if any(failed(r) for _, r in business):
++            budget.pending_failure = True
++        memory = getattr(self, '_v2_classifier_state_memory', None)
++        claims = list(memory.llm_ready_claims.values()) if memory is not None else []
++        # Retain all claims, including ones rejected for missing read evidence.
++        # Their declared scopes are advisory; the normal readiness validator
++        # remains authoritative and is run at the next request boundary.
++        watched = {normalized(p) for c in claims for k in
++                   ('read_set', 'validation_read_set', 'missing_read_evidence_paths')
++                   for p in c.get(k, []) if isinstance(p, str)}
++        projected = self._v2_project_tool_evidence(state)
++        ids = {c.id for c, r in business if not failed(r)}
++        facts = [v for group in projected.reads.values() for v in group.values()]
++        facts += list(projected.writes.values())
++        old_facts = ([v for group in memory.reads.values() for v in group.values()]
++                     + list(memory.writes.values())) if memory is not None else []
++        old_signatures = {(normalized(v.get('path')), v.get('content_sha256', ''),
++                           v.get('truncated', False)) for v in old_facts}
++        for fact in facts:
++            path = normalized(fact.get('path'))
++            if fact.get('evidence_id') not in ids or not any(overlaps(path, p) for p in watched):
++                continue
++            signature = (path, fact.get('content_sha256', ''), fact.get('truncated', False))
++            if signature not in budget.seen_dependencies and signature not in old_signatures:
++                budget.seen_dependencies.add(signature)
++                budget.pending_dependency = True
++        if budget.pending_failure:
++            return 'business_failure_feedback'
++        if budget.pending_dependency:
++            return 'new_dependency_evidence'
++        return ''
++
++    def _hb_should_schedule(self, state, reason):
++        if not self._hb_enabled():
++            return True
++        budget = self._hb_budget(state)
++        if reason not in CRITICAL:
++            budget.buffered_batches += 1
++            projected = self._v2_project_tool_evidence(state)
++            content_evidence = any(projected.reads.values()) or bool(projected.writes)
++            # Do not spend the first review on an inventory-only receipt. The
++            # first actual content evidence is reviewed before parent coding.
++            due = content_evidence and (budget.requests == 0 or budget.buffered_batches >= budget.batch_size)
++            if not due:
++                self._hb_emit('handshake_trigger_coalesced', state, reason=reason)
++                return False
++        if not budget.allowed(reason):
++            self._hb_emit('handshake_trigger_budget_deferred', state, reason=reason,
++                          critical=reason in CRITICAL, retained_evidence=True)
++            if reason in CRITICAL:
++                self._hb_notice(state, reason)
++            return False
++        budget.pending_failure = budget.pending_dependency = False
++        self._hb_emit('handshake_trigger_admitted', state, reason=reason, critical=reason in CRITICAL)
++        return True
++
++    def _hb_before_request(self, state):
++        if not self._hb_enabled() or not state.v2_frontier_handshake_pending:
++            return
++        budget = self._hb_budget(state)
++        reason, generation = state.v2_frontier_handshake_reason, state.v2_frontier_handshake_generation
++        if budget.allowed(reason, generation):
++            return
++        # A malformed report does not open another generation or discard facts.
++        # Close its authorization, retain the exact error, resume business.
++        state.v2_frontier_handshake_pending = False
++        state.v2_frontier_handshake_reason = ''
++        self._report_request_lease = self._report_dispatch_permit = None
++        self._frontier_report_request_active = False
++        self._hs_discard('handshake_budget_closed')
++        self._hb_notice(state, 'report_retry_or_task_budget_exhausted')
++        self._hb_emit('handshake_request_budget_closed', state, reason=reason,
++                      generation_requests=budget.generation_requests.get(generation, 0),
++                      frontier_committed=False, business_continues=True)
++
++    def _hb_count_request(self, state, schemas):
++        if not self._hb_enabled() or [s['function']['name'] for s in schemas] != ['report_frontier_state']:
++            return
++        budget = self._hb_budget(state)
++        budget.count(state.inference_request_id, state.v2_frontier_handshake_generation,
++                     state.v2_frontier_handshake_reason)
++        self._hb_emit('handshake_request_budget_consumed', state,
++                      request_id=state.inference_request_id, reason=state.v2_frontier_handshake_reason)
+diff --git a/src/sempu/backend/handshake_speculation.py b/src/sempu/backend/handshake_speculation.py
+--- a/src/sempu/backend/handshake_speculation.py
++++ b/src/sempu/backend/handshake_speculation.py
+@@ -12,6 +12,7 @@
+ import hashlib
+ import json
+ import math
++import os
+ import re
+ import threading
+ import time
+@@ -136,6 +137,7 @@
+         self.handshake_speculation_provider_factory=provider_factory
+         self.handshake_speculation_commit_observer=commit_observer
+         self._hs_ticket=None; self._hs_pool=None; self._hs_generations=[]
++        self._hs_attempted_generations=set()
+ 
+     def _hs_emit(self,event,ticket=None,**data):
+         if ticket is not None:data.update(generation_id=ticket.id,handshake_generation=ticket.generation,
+@@ -197,6 +199,13 @@
+                 or state.status!='running' or state.reasoning_mode!='off'
+                 or self._cancel_event.is_set()
+                 or state.step>=self.max_steps or self.speculation_manager is not None):return
++        generation_key=(state.run_id,state.scope_id,state.v2_frontier_handshake_generation)
++        if generation_key in self._hs_attempted_generations:
++            self._hs_emit('not_started',reason='generation_already_attempted');return
++        # Failed report validation must be repaired by the coordinator first.
++        # Another shadow cannot repair its schema or learn the future feedback.
++        if self._hs_latest_failed_report(state):
++            self._hs_emit('not_started',reason='report_validation_retry');return
+         if any(g.future is not None and not g.future.done() for g in self._hs_generations):
+             self._hs_emit('not_started',reason='previous_discarded_request_still_running');return
+         # A malformed report retry must not create a new speculative request on
+@@ -209,6 +218,8 @@
+             self._hs_emit('not_started',reason='report_retry');return
+         try:
+             preview,schemas,routing=self._hs_business_preview(state)
++            if not any(s['function']['name'] not in CONTROL_TOOLS for s in schemas):
++                self._hs_emit('not_started',reason='no_business_action_available');return
+             provider=self._hs_new_provider()
+             if provider is None:
+                 self._hs_emit('not_started',reason='no_independent_inference_only_provider');return
+@@ -223,14 +234,38 @@
+             schemas,routing.to_dict(),provider,preview.inference_request_id,preview.inference_session_id)
+         if self._hs_pool is None:self._hs_pool=ThreadPoolExecutor(max_workers=1,thread_name_prefix='handshake-model-only')
+         self._hs_ticket=ticket;self._hs_generations.append(ticket)
++        self._hs_attempted_generations.add(generation_key)
+         self._hs_emit('started',ticket,snapshot_digest=digest(ticket.prefix),tool_names=[s['function']['name'] for s in schemas])
+         request = self._vp_business_request(preview)
+         ticket.future=self._hs_pool.submit(self._hs_generate,ticket,request,copy.deepcopy(schemas),copy.deepcopy(routing))
+ 
++    @staticmethod
++    def _hs_latest_failed_report(state):
++        for message in reversed(state.messages):
++            if message.get('role')!='tool':continue
++            if message.get('name')!='report_frontier_state':return False
++            try:receipt=json.loads(message.get('content',''))
++            except (ValueError,TypeError):return True
++            return isinstance(receipt,dict) and receipt.get('ok') is False
++        return False
++
++    def _hs_low_reasoning_compatible(self,turn):
++        # This frozen adapter maps the logical off route to physical GLM low.
++        # Match its explicit mode and endpoint; other reasoning routes retain
++        # the old gate. Reasoning stays in the ModelTurn and usage ledger.
++        return (getattr(self.provider,'model',None)=='glm-5.3'
++            and getattr(self.provider,'base_url','').rstrip('/')=='https://open.bigmodel.cn/api/paas/v4'
++            and os.getenv('SEMSERVE_GLM_REASONING_EFFORT')=='low'
++            and turn.route_info.get('requested_reasoning','off')=='off'
++            and turn.route_info.get('finish_reason')=='tool_calls'
++            and bool(turn.tool_calls))
++
+     def _hs_generate(self,ticket,state,schemas,routing):
+         with ticket.lock:ticket.started=time.time()
+         try:
+-            turn=ticket.provider.complete(state,schemas,routing)
++            from sempu.frontend.business_history_projection import business_request
++            request = business_request(self, state, schemas)
++            turn=ticket.provider.complete(request,schemas,routing)
+             with ticket.lock:ticket.usage=copy.deepcopy(getattr(turn,'usage',{}) or {})
+             return turn
+         except BaseException as exc:
+@@ -314,7 +349,8 @@
+         if turn.route_info.get('output_budget_exhausted') or turn.route_info.get('finish_reason')=='length':return 'output_truncated'
+         if (turn.assistant_message.get('reasoning_content') or turn.usage.get('reasoning_tokens')
+                 or isinstance(turn.usage.get('completion_tokens_details'),dict)
+-                and turn.usage['completion_tokens_details'].get('reasoning_tokens')):return 'reasoning_output'
++                and turn.usage['completion_tokens_details'].get('reasoning_tokens')):
++            if not self._hs_low_reasoning_compatible(turn):return 'reasoning_output'
+         if turn.route_info.get('requested_reasoning','off')!='off':return 'reasoning_route'
+         ids=set();wire=turn.assistant_message.get('tool_calls') or []
+         if not isinstance(wire,list):return 'assistant_call_mismatch'
+@@ -339,6 +375,8 @@
+     def _hs_primary_complete(self, state, schemas, routing):
+         self._recovery_require_open()
+         request = state if self._guard_serial_selfcheck(state) else self._vp_business_request(state)
++        from sempu.frontend.business_history_projection import business_request
++        request = business_request(self, request, schemas)
+         turn = self.provider.complete(request, schemas, routing)
+         self._recovery_require_open()
+         return turn
+diff --git a/src/sempu/backend/parallel_runtime_v2.py b/src/sempu/backend/parallel_runtime_v2.py
+--- a/src/sempu/backend/parallel_runtime_v2.py
++++ b/src/sempu/backend/parallel_runtime_v2.py
+@@ -11,6 +11,7 @@
+ from sempu.frontend.classifier_state_memory import RuntimeClassifierState, is_contract_path
+ from sempu.frontend.dynamic_frontier import canonical_work_unit_id
+ from sempu.frontend.g1_discovery import contract_heuristics_enabled
++from sempu.frontend.handshake_batching import HandshakeBatchingMixin
+ 
+ 
+ def _result_ok(result):
+@@ -68,7 +69,7 @@
+     return observations
+ 
+ 
+-class ParallelRuntimeV2Mixin:
++class ParallelRuntimeV2Mixin(HandshakeBatchingMixin):
+     def _g1_discovery_inventory(self, state):
+         from sempu.frontend.g1_discovery import build_discovery_inventory
+         if not contract_heuristics_enabled():
+@@ -88,6 +89,7 @@
+ 
+     def _v2_before_request(self, state, node_id):
+         """Only this boundary evaluates. step is the last completed model turn."""
++        self._hb_before_request(state)
+         offer = state.pending_v2_offer
+         if offer is not None and state.step + 1 > offer.expires_after_step:
+             self._v2_close_offer(state, "expired_without_explicit_decision")
+@@ -132,6 +134,8 @@
+         ):
+             return False
+         if state.v2_frontier_handshake_pending:
++            return False
++        if not self._hb_should_schedule(state, str(reason)):
+             return False
+         state.v2_frontier_handshake_generation += 1
+         state.v2_frontier_handshake_pending = True
+@@ -765,6 +769,7 @@
+             )
+             return committed_node
+ 
++        critical_reason = self._hb_reason_for_batch(state, calls, results)
+         successful_write_signatures = self._v2_successful_write_signatures(calls, results)
+         successful_write_paths = set(successful_write_signatures)
+         if (
+@@ -780,6 +785,8 @@
+             self._v2_schedule_frontier_handshake(
+                 state, "root_semantic_join_committed"
+             )
++        elif critical_reason:
++            self._v2_schedule_frontier_handshake(state, critical_reason)
+         else:
+             evidence_signature = self._v2_successful_evidence_batch_signature(
+                 calls, results
+diff --git a/src/sempu/providers/review_stream.py b/src/sempu/providers/review_stream.py
+--- a/src/sempu/providers/review_stream.py
++++ b/src/sempu/providers/review_stream.py
+@@ -4,6 +4,7 @@
+ No partial message is returned to Runtime, even when a tool call arrives first.
+ """
+ import json
++import os
+ import re
+ 
+ from sempu.verification.selfcheck_deadline import bounded_timeout
+@@ -28,6 +29,7 @@
+ 
+ def read_submission(response):
+     content = []
++    reasoning = []
+     content_chars = 0
+     calls = {}
+     usage = {}
+@@ -63,7 +65,11 @@
+                 raise ReviewStreamError('D2_REVIEW_INVALID_STREAM', 'Only one completion choice is admitted.')
+             delta = choice.get('delta') or {}
+             if delta.get('reasoning_content'):
+-                raise ReviewStreamError('D2_REVIEW_REASONING_FORBIDDEN', 'Thinking must remain disabled.')
++                if (os.getenv('SEMSERVE_EXECUTOR_MODEL') == 'glm-5.3'
++                        and os.getenv('SEMSERVE_GLM_REASONING_EFFORT') == 'low'):
++                    reasoning.append(delta['reasoning_content'])
++                else:
++                    raise ReviewStreamError('D2_REVIEW_REASONING_FORBIDDEN', 'Thinking must remain disabled.')
+             piece = delta.get('content') or ''
+             content_chars += len(piece)
+             if content_chars > NARRATION_LIMIT:
+@@ -95,6 +101,8 @@
+         raise ReviewStreamError('D2_REVIEW_INVALID_SUBMISSION', 'Exactly one named submit_self_check call is required.')
+     # Existing output-budget and schema validation still reject truncated/invalid arguments.
+     message = dict(role='assistant', content=''.join(content))
++    if reasoning:
++        message['reasoning_content'] = ''.join(reasoning)
+     if ordered:
+         message['tool_calls'] = ordered
+     data = dict(metadata, choices=[dict(index=0, message=message, finish_reason=finish)], usage=usage)
+diff --git a/src/sempu/frontend/report_authorization.py b/src/sempu/frontend/report_authorization.py
+--- a/src/sempu/frontend/report_authorization.py
++++ b/src/sempu/frontend/report_authorization.py
+@@ -18,15 +18,64 @@
+ 
+ 
+ class ReportAuthorizationMixin:
+-    @staticmethod
+-    def _report_scoped_prompt(state, prompt):
++    def _report_scoped_prompt(self, state, prompt):
+         scope = {'mode':'report_only', 'run_id':state.run_id, 'scope_id':state.scope_id,
+                  'request_id':state.inference_request_id,
+                  'generation':state.v2_frontier_handshake_generation}
+         return (prompt + '\n[RUNTIME_REQUEST_SCOPE] ' + json.dumps(scope, sort_keys=True) +
+                 '\nThis instruction authorizes only the request and generation above. '
+                 'After its report result, it is historical context, not an instruction '
+-                'to report again. Subsequent business requests must resume the original task.')
++                'to report again. Subsequent business requests must resume the original task.'
++                + self._report_schema_repair_prompt(state))
++
++    def _report_schema_repair_prompt(self, state):
++        """Repair an uncommitted wire format without dropping semantic claims.
++
++        Stop at business evidence or a successful report. No schema defaults,
++        empty replacement reports, new leases or frontier commits are created.
++        The ordinary validators remain the authority for the next dispatch.
++        """
++        receipt = None
++        for message in reversed(state.messages):
++            if message.get('role') != 'tool':
++                continue
++            if message.get('name') != REPORT:
++                return ''
++            try:
++                receipt = json.loads(message.get('content', ''))
++            except (ValueError, TypeError):
++                return ''
++            break
++        if (not isinstance(receipt, dict) or receipt.get('ok') is not False
++                or not receipt.get('not_executed')
++                or not (receipt.get('validation_errors')
++                        or receipt.get('exception_type') in {'JSONDecodeError', 'ToolArgumentValidationError'}
++                        or 'not valid JSON' in str(receipt.get('error', '')))):
++            return ''
++        schema = next((s['function'].get('parameters', {}) for s in self.tools.schemas()
++                       if s.get('function', {}).get('name') == REPORT), {})
++
++        def shape(value):
++            out = {k: value[k] for k in ('type', 'required', 'enum', 'maxLength',
++                   'maxItems', 'additionalProperties') if k in value}
++            if isinstance(value.get('properties'), dict):
++                out['properties'] = {k: shape(v) for k, v in value['properties'].items()}
++            if isinstance(value.get('items'), dict):
++                out['items'] = shape(value['items'])
++            return out
++
++        repair = {'generation': state.v2_frontier_handshake_generation,
++                  'error': receipt.get('error'),
++                  'validation_errors': receipt.get('validation_errors', []),
++                  'wire_shape': shape(schema),
++                  'instruction': 'The previous report was NOT executed. Repair its JSON and only '
++                    'the listed schema errors in this same generation. Preserve all valid work '
++                    'claims and their evidence; do not replace them with an empty frontier to '
++                    'avoid validation. Include every required field, use only declared keys, '
++                    'and keep strings within their stated bounds. Do not invent missing '
++                    'semantic facts. The next call is still validated normally.'}
++        return '\n[RUNTIME_REPORT_SCHEMA_REPAIR] ' + json.dumps(repair, ensure_ascii=False,
++                                                               separators=(',', ':'))
+ 
+     def _report_business_mode(self, state):
+         if (self.depth != 0 or state.parent_task_id
+diff --git a/src/sempu/runtime.py b/src/sempu/runtime.py
+--- a/src/sempu/runtime.py
++++ b/src/sempu/runtime.py
+@@ -889,6 +889,7 @@
+ 
+             try:
+                 with self._guard_selfcheck_deadline_scope(state):
++                    self._hb_count_request(state, tool_schemas)
+                     turn = self._hs_complete(state, tool_schemas, routing_context)
+                 self._guard_check_selfcheck_deadline(state)
+             except BaseException as exc:
+diff --git a/src/sempu/types.py b/src/sempu/types.py
+--- a/src/sempu/types.py
++++ b/src/sempu/types.py
+@@ -95,6 +95,7 @@
+     # Frontier reports are commit-style semantic handshakes.  A pending
+     # generation exposes only report_frontier_state; the successful tool
+     # result must be merged and evaluated before ordinary work resumes.
++    _handshake_budget: Any = None
+     v2_frontier_handshake_pending: bool = False
+     v2_frontier_handshake_reason: str = ""
+     v2_frontier_handshake_generation: int = 0
+diff --git a/src/sempu/frontend/handshake_report_contract.py b/src/sempu/frontend/handshake_report_contract.py
+new file mode 100644
+--- /dev/null
++++ b/src/sempu/frontend/handshake_report_contract.py
+@@ -0,0 +1,211 @@
++"""Schema-derived, stable report instructions for the H3A model projection.
++
++Only request copies are changed. Tool schemas, Runtime history, evidence,
++authorization, report arguments and the H3 snapshot/delta algorithm are untouched.
++"""
++from __future__ import annotations
++
++import copy
++from functools import lru_cache
++import json
++import re
++
++import jsonschema
++
++
++PROFILE = 'h3a-report-contract-prefix-v1'
++START = '[FRONTIER_REPORT_PROTOCOL]'
++END = '[END_FRONTIER_REPORT_PROTOCOL]'
++REPAIR_MARKER = '[CURRENT_REPORT_REPAIR_FEEDBACK]'
++OLD_REPAIR_MARKER = '[RUNTIME_REPORT_SCHEMA_REPAIR]'
++REPORT = 'report_frontier_state'
++
++# These sentences are moved, verbatim, from the dynamic request to the fixed
++# protocol. Semantic boundary/G1 guidance and the scoped grant remain dynamic.
++PROFILE_RULE = (
++    'For each candidate in ready_upsert, include difficulty (low, medium, or high) '
++    'for the remaining implementation and verification effort, and length (short, '
++    'medium, or long) for the remaining work relative to other candidates. '
++    'Estimate from visible evidence. Low difficulty and short length are valid '
++    'estimates and do not disqualify a candidate.'
++)
++REPORT_RULE = (
++    'Report only state changes justified by completed tool results. Never '
++    'list an output already written unless a later observed failure requires '
++    'repair. Empty ready_upsert is valid. Call report_frontier_state exactly '
++    'once; do not answer the task or call another tool in this turn.'
++)
++SCOPE_RULE = (
++    'This instruction authorizes only the request and generation above. '
++    'After its report result, it is historical context, not an instruction '
++    'to report again. Subsequent business requests must resume the original task.'
++)
++
++
++def _compact(value):
++    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(',', ':'))
++
++
++def report_schema(tools):
++    """Require the actual report-only API schema, not a second handwritten one."""
++    if len(tools) != 1:
++        return None
++    function = tools[0].get('function', {})
++    schema = function.get('parameters')
++    if function.get('name') != REPORT or not isinstance(schema, dict):
++        return None
++    return schema
++
++
++def _brief_card(schema):
++    props = schema.get('properties', {})
++    unit = props.get('ready_upsert', {}).get('items', {}).get('properties', {})
++    enums = {name: node['enum'] for name, node in unit.items() if 'enum' in node}
++    lengths = {name: node['maxLength'] for name, node in unit.items()
++               if node.get('type') == 'string' and 'maxLength' in node}
++    array_max = {name: node['maxItems'] for name, node in props.items() if 'maxItems' in node}
++    item_max = {name: node['items']['maxLength'] for name, node in props.items()
++                if isinstance(node.get('items'), dict) and 'maxLength' in node['items']}
++
++    def uniform(values):
++        return next(iter(values.values())) if values and len(set(values.values())) == 1 else values
++
++    return {'candidate_enums': enums, 'candidate_string_max': lengths,
++            'delta_array_max': uniform(array_max), 'delta_text_item_max': uniform(item_max)}
++
++
++def _example(schema):
++    """Generate a shape example from this schema; never publish an invalid one."""
++    candidate = {
++        'work_unit_id': 'unit-1', 'kind': 'implementation', 'surface': 'component',
++        'goal': 'Implement and verify one unfinished unit.', 'needs': [],
++        'read_set': ['<observed-input-path>'], 'write_set': ['<owned-output-path>'],
++        'evidence_ids': ['<current-runtime-evidence-id>'],
++        'focused_check': '<bounded-check-command>',
++        'completion_contract': {'required_artifact_paths': ['<owned-output-path>'],
++                                'required_test_targets': []},
++        'workload_hint': 'medium', 'difficulty': 'medium', 'length': 'medium',
++    }
++    properties = schema.get('properties', {})
++    unit_schema = properties.get('ready_upsert', {}).get('items', {})
++    candidate = {k: v for k, v in candidate.items() if k in unit_schema.get('properties', {})}
++    value = {k: ('inspect' if k == 'phase' else [candidate] if k == 'ready_upsert' else [])
++             for k in schema.get('required', [])}
++    if list(jsonschema.Draft202012Validator(schema).iter_errors(value)):
++        return None
++    return value
++
++
++@lru_cache(maxsize=16)
++def _protocol(schema_text, repair_instruction):
++    schema = json.loads(schema_text)
++    # Required names/types are demonstrated by the generated complete example;
++    # keep bounds/enums concise instead of copying the full API schema again.
++    card = _brief_card(schema)
++    repair_rules = repair_instruction
++    for repeated in (
++        'Call report_frontier_state exactly once; no ordinary tools in this request. ',
++        'Report the current delta, not the entire history of completed files. ',
++        'This feedback applies only to the current report request/generation; it is not new business evidence or progress.',
++    ):
++        repair_rules = repair_rules.replace(repeated, '')
++    text = [START, 'Version: '+PROFILE,
++        'The supplied report_frontier_state tool parameters are the sole authoritative '
++        'schema. The card and example below are generated from that same schema. '
++        'Use every required key, exact field names, JSON types and limits; no undeclared keys.',
++        REPORT_RULE, 'The current scoped grant is in latest_report_request. It authorizes '
++        'only that root request/generation, never a child or later business turn.',
++        'If latest_report_request contains a current failure: '+repair_rules.strip(),
++        'Common limits/enums (all remaining constraints are in tools): '+_compact(card)]
++    if 'difficulty' in schema.get('properties', {}).get('ready_upsert', {}).get('items', {}).get('properties', {}):
++        text.append('difficulty and length describe remaining implementation/check effort '
++                    'relative to other candidates. Low/short values remain valid candidates.')
++    example = _example(schema)
++    if example is not None:
++        text += ['Complete shape example only; replace all placeholders with observed task '
++                 'facts. It is not a proposed frontier or execution evidence: '+_compact(example)]
++    text.append(END)
++    return '\n'.join(text)+'\n\n'
++
++
++def _without_legacy_example(text):
++    decoder = json.JSONDecoder()
++    edits = []
++    for match in re.finditer(r'(?m)^[ \t]*\{', text):
++        offset = text.index('{', match.start())
++        try:
++            value, length = decoder.raw_decode(text[offset:])
++        except ValueError:
++            continue
++        if isinstance(value, dict) and {'work_unit_id', 'completion_contract', 'read_set', 'write_set'} <= value.keys():
++            # The old preamble repeats protocol rules now in the fixed block.
++            # Retain the producer/readiness guidance following its example.
++            preamble = text.rfind('At a root-agent boundary where Runtime requests a report-only turn, call', 0, offset)
++            begin = preamble if preamble >= 0 and '\n\n' not in text[preamble:offset] else offset
++            if edits and begin < edits[-1][1]:
++                begin = offset
++            edits.append((begin, offset+length))
++    for begin, end in reversed(edits):
++        text = text[:begin]+'See FRONTIER_REPORT_PROTOCOL for the complete current shape example.'+text[end:]
++    text = re.sub(r'at most three ready work units and four short items in each other\s+list',
++                  'the item limits in the supplied report schema', text)
++    return text.replace('do not spend its three slots', 'do not spend its slots')
++
++
++def stable_system(text, tools, repair_instruction):
++    schema = report_schema(tools)
++    if schema is None:
++        return text
++    # Idempotent when an already projected request is inspected locally.
++    if text.startswith(START) and END in text:
++        text = text.split(END, 1)[1].lstrip('\n')
++    return _protocol(_compact(schema), repair_instruction)+_without_legacy_example(text)
++
++
++def _strip_json_block(text, marker):
++    """Remove only a well-formed Runtime block at a line boundary."""
++    decoder = json.JSONDecoder()
++    offset = 0
++    while True:
++        found = text.find(marker, offset)
++        if found < 0:
++            return text
++        if found and text[found-1] != '\n':
++            offset = found+len(marker)
++            continue
++        start = found+len(marker)
++        while start < len(text) and text[start].isspace():
++            start += 1
++        try:
++            value, length = decoder.raw_decode(text[start:])
++        except ValueError:
++            offset = start
++            continue
++        if not isinstance(value, dict):
++            offset = start+length
++            continue
++        text = text[:found]+text[start+length:]
++        offset = found
++
++
++def compact_feedback(feedback):
++    """Keep bound failures and diagnostics, omitting shared static definitions."""
++    value = copy.deepcopy(feedback)
++    value.pop('next_action', None)
++    if isinstance(value.get('receipt'), dict):
++        value['receipt'].pop('next_action', None)
++    for row in value.get('schema_diagnostics', []):
++        row.pop('constraint', None)
++    return value
++
++
++def project_request(text, feedback):
++    text = _strip_json_block(text, OLD_REPAIR_MARKER)
++    text = _strip_json_block(text, REPAIR_MARKER)
++    for instruction in (PROFILE_RULE, REPORT_RULE, SCOPE_RULE):
++        pattern = re.escape(instruction).replace(r'\ ', r'\s+')
++        text = re.sub(pattern, '', text)
++    text = text.strip()
++    if feedback is not None:
++        text += '\n'+REPAIR_MARKER+'\n'+_compact(compact_feedback(feedback))
++    return text
+diff --git a/src/sempu/frontend/handshake_async_memory.py b/src/sempu/frontend/handshake_async_memory.py
+--- a/src/sempu/frontend/handshake_async_memory.py
++++ b/src/sempu/frontend/handshake_async_memory.py
+@@ -15,6 +15,8 @@
+ import jsonschema
+ 
+ from sempu.frontend.handshake_compression import build_handshake_input, compact, digest
++from sempu.frontend.handshake_report_contract import (PROFILE as REPORT_CONTRACT_PROFILE,
++                                      report_schema, stable_system, project_request)
+ 
+ 
+ SUMMARY_TOOL = "commit_handshake_memory"
+@@ -703,6 +705,9 @@
+                     return c1, c1_meta
+             system = copy.deepcopy(messages[0])
+             system["content"] += C4_NOTE
++            fixed_contract = self.native_h3 and report_schema(report_tools) is not None
++            if fixed_contract:
++                system["content"] = stable_system(system["content"], report_tools, REPORT_REPAIR_INSTRUCTION)
+             task = copy.deepcopy(next(m for m in messages if m.get("role") == "user"))
+             historical = _wire_history(memo, native_h3=self.native_h3)
+             all_sources = sources_from_messages(messages)
+@@ -710,7 +715,9 @@
+             delta = [r for key, r in all_sources.items() if key not in covered]
+             report_request = next((m.get("content", "") for m in reversed(messages)
+                                    if m.get("role") == "user" and str(m.get("content", "")).startswith("Runtime requires")), "")
+-            if repair is not None:
++            if fixed_contract:
++                report_request = project_request(report_request, repair)
++            elif repair is not None:
+                 report_request += "\n" + _report_repair_text(repair)
+             hard = hard_runtime_state(verified, control)
+             # Older quoted file evidence is explicitly historical; do not mutate
+@@ -727,6 +734,8 @@
+                     "summary_prefix_digest": memo["prefix_digest"] if memo else None,
+                     "delta_sources": len(delta), "original_chars": len(compact(messages)),
+                     "original_sha256": digest(messages), "wire_projection": H1_PROFILE}
++            if fixed_contract:
++                meta["report_contract_prefix"] = REPORT_CONTRACT_PROFILE
+             if repair is not None:
+                 meta["report_repair_feedback"] = REPORT_REPAIR_PROFILE
+             if self.native_h3:
+diff --git a/src/sempu/providers/glm_low.py b/src/sempu/providers/glm_low.py
+new file mode 100644
+--- /dev/null
++++ b/src/sempu/providers/glm_low.py
+@@ -0,0 +1,59 @@
++"""Provider-only GLM adapter for the frozen thinking-low native Runtime."""
++from dataclasses import dataclass,field
++import hashlib,json,os,urllib.request
++BASE_URL='https://open.bigmodel.cn/api/paas/v4'
++MODEL='glm-5.3'
++KEY_ENV='SEMSERVE_EXECUTOR_API_KEY'
++
++class NoRedirect(urllib.request.HTTPRedirectHandler):
++ def redirect_request(self,request,fp,code,message,headers,new_url):return None
++
++@dataclass(frozen=True)
++class ExecutorBackend:
++ base_url:str
++ model:str
++ key:str=field(default='',repr=False)
++ enabled:bool=False
++
++ @classmethod
++ def from_environment(cls,default_base,default_model,env=None):
++  env=os.environ if env is None else env
++  base=env.get('SEMSERVE_EXECUTOR_BASE_URL','').rstrip('/');model=env.get('SEMSERVE_EXECUTOR_MODEL','')
++  if not base:
++   if model or env.get(KEY_ENV):raise ValueError('Explicit backend URL, model and key required')
++   return cls(default_base.rstrip('/'),default_model)
++  if base!=BASE_URL or model!=MODEL:raise ValueError('This experiment pins official GLM5.3')
++  key=env.get(KEY_ENV,'').strip()
++  if not key:raise ValueError('Missing SEMSERVE_EXECUTOR_API_KEY; no fallback')
++  return cls(base,model,key,True)
++
++ def matches_base(self,base):return self.enabled and base.rstrip('/')==self.base_url
++ def receipt(self):
++  return {'backend_profile':'glm53-low-native-v55','executor_base_url':self.base_url,'executor_model':self.model,
++   'enable_thinking':True,'reasoning_mode':'low','requested_thinking':{'type':'enabled'},
++   'key_fingerprint':hashlib.sha256(self.key.encode()).hexdigest()[:12] if self.key else None,
++   'credential_source':KEY_ENV,'fallback_enabled':False}
++
++ def prepare(self,request):
++  if not self.enabled or request.full_url!=self.base_url+'/chat/completions':raise ValueError('GLM credential endpoint mismatch')
++  body=json.loads(request.data)
++  if body.get('model')!=self.model:raise ValueError('GLM model mismatch')
++  for name in ['thinking','reasoning_effort','enable_thinking','thinking_budget','extra_body','chat_template_kwargs','rid','session_id','session_params','seed']:
++   body.pop(name,None)
++  body['thinking']={'type':'enabled'}
++  body['reasoning_effort']='low'
++  if body.get('tool_choice')=='required' and len(body.get('tools',[]))==1:
++   body['tool_choice']={'type':'function','function':{'name':body['tools'][0]['function']['name']}}
++  request.data=json.dumps(body,ensure_ascii=False).encode('utf-8')
++  request.remove_header('Authorization');request.add_header('Authorization','Bearer '+self.key)
++  return body
++
++ def wire(self,request,original,record,scope,*args,**kwargs):
++  self.prepare(request)
++  from sempu.providers.deepseek import official_wire
++  opener=urllib.request.build_opener(NoRedirect())
++  def audited(name,row):
++   row=dict(row,endpoint_host='open.bigmodel.cn',requested_thinking={'type':'enabled'},
++    reasoning_effort='low',requested_enable_thinking=True,backend_profile='glm53-low-native-v55')
++   record(name,row)
++  return official_wire(request,opener.open,audited,scope,*args,**kwargs)
+diff --git a/src/sempu/providers/openai_compat.py b/src/sempu/providers/openai_compat.py
+--- a/src/sempu/providers/openai_compat.py
++++ b/src/sempu/providers/openai_compat.py
+@@ -167,6 +167,13 @@
+             headers=headers,
+             method="POST",
+         )
++        from sempu.providers.glm_low import BASE_URL, MODEL, ExecutorBackend
++        if request_base_url != BASE_URL or requested_model != MODEL:
++            raise ProviderError("GLM-low build requires the configured GLM endpoint and model")
++        glm_backend = ExecutorBackend(BASE_URL, MODEL, self.api_key, True)
++        def open_completion(request, *, timeout):
++            return glm_backend.wire(request, urlopen, getattr(self, "record_wire", lambda *args: None),
++                                    state.scope_id, timeout=timeout)
+         try:
+             with open_completion(request, timeout=bounded_timeout(self.timeout_seconds)) as response:
+                 stream_receipt = {}

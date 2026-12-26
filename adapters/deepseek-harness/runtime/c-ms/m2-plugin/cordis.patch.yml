@@ -1,0 +1,5 @@
+- insert:
+    - id: semserve-m2
+      name: '@local/dsh-semserve-m2'
+      config:
+        mode: 'off'

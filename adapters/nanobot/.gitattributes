@@ -1,0 +1,4 @@
+/glm/** text eol=lf
+/portable/** text eol=lf
+/portable/runtime/** -text -whitespace
+/portable/sp/** -text -whitespace

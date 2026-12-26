@@ -1,0 +1,58 @@
+{
+  "schema": "sempu.value.r5.training-release.v1",
+  "base_model_id": "Qwen/Qwen3-8B",
+  "revision": "b968826d9c46dd6066d109eabc6255188de91218",
+  "seed": 20261128,
+  "thinking": false,
+  "lora_rank": 16,
+  "lora_alpha": 32,
+  "lora_targets": [
+    "q_proj",
+    "v_proj"
+  ],
+  "learning_rate": 2e-05,
+  "epochs": 8,
+  "gradient_accumulation": 8,
+  "weight_decay": 0.0,
+  "max_grad_norm": 1.0,
+  "max_seq_length": 8192,
+  "max_new_tokens": 32,
+  "checkpoint_epochs": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8
+  ],
+  "selection": [
+    "validation_positive_f1",
+    "validation_positive_recall",
+    "negative_false_positive_rate",
+    "earlier_step"
+  ],
+  "data_sha256": {
+    "train.messages.jsonl": "a9edfbabceff8426b9699c120d3bc9f5abc664bef6e498a83b8e0899d1efbc05",
+    "validation.messages.jsonl": "0642a95606b94f4f670f9613539f910898762971a80b2c2658d97b20ff8a6e7b"
+  },
+  "sizes": {
+    "train": 448,
+    "validation": 43
+  },
+  "precision": "bfloat16",
+  "initial_adapter": "pinned prior-adapter snapshot",
+  "train_sampling": "4 rotating 224:56 panels repeated twice, 35 mixed batches of 8 per epoch",
+  "online_predictor_replaced": false,
+  "class_balance": "8:2 by count, equal per-example weight",
+  "legacy_validation_rows": 18,
+  "order_sha256": "813926a8c19dd51dc128ff7a56c7840d28c5d00f1f2f71e51ce6f5d0095e0cb7",
+  "fixed_train_size": 448,
+  "train_max_padded_tokens": 10800,
+  "epoch_size": 280,
+  "training_source": "Codex synthetic policy labels only, no measured gain",
+  "fixed_train_description": "448 unique synthetic frontiers, balanced; NLL on all, no selection on training",
+  "paper_evaluation": "Paper diagnostic is documented separately in evaluation/paper-diagnostic-31.json",
+  "warm_start_revision": "8c0c2137238d5da564b47680d949e83c8b115aba"
+}

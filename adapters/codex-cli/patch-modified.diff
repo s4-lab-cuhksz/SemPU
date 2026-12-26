@@ -1,0 +1,437 @@
+diff --git a/core/src/lib.rs b/core/src/lib.rs
+--- a/core/src/lib.rs
++++ b/core/src/lib.rs
+@@ -18,6 +18,7 @@
+ pub use responses_headers::CodexResponsesHeaders;
+ mod responses_metadata;
+ mod responses_retry;
++pub(crate) mod semantic_parallel;
+ pub(crate) mod session;
+ pub use codex_protocol::turn_input::NotSubmittedReason;
+ pub use codex_protocol::turn_input::RecoverTurnRequest;
+diff --git a/core/src/context/world_state/mod.rs b/core/src/context/world_state/mod.rs
+--- a/core/src/context/world_state/mod.rs
++++ b/core/src/context/world_state/mod.rs
+@@ -44,6 +44,8 @@
+ pub(crate) use context_window_guidance::ContextWindowGuidanceState;
+ pub(crate) use environment::EnvironmentsState;
+ pub(crate) use environments_instructions::EnvironmentsInstructionsState;
++pub(crate) mod frontier;
++pub(crate) use frontier::SemanticParallelFrontierState;
+ pub(crate) use managed_developer_instructions::ManagedDeveloperInstructions;
+ pub(crate) use managed_developer_instructions::ManagedDeveloperInstructionsState;
+ pub(crate) use managed_developer_instructions::validate_managed_developer_instructions;
+diff --git a/core/src/tools/handlers/mod.rs b/core/src/tools/handlers/mod.rs
+--- a/core/src/tools/handlers/mod.rs
++++ b/core/src/tools/handlers/mod.rs
+@@ -24,6 +24,7 @@
+ mod request_user_input;
+ mod request_user_input_async;
+ pub(crate) mod request_user_input_spec;
++pub(crate) mod report_frontier_state;
+ mod send_message_to_user_async;
+ pub(crate) mod shell_spec;
+ mod sleep;
+diff --git a/core/src/tools/spec_plan.rs b/core/src/tools/spec_plan.rs
+--- a/core/src/tools/spec_plan.rs
++++ b/core/src/tools/spec_plan.rs
+@@ -1195,6 +1195,26 @@
+     add_mcp_resource_tools(context, registry);
+     add_core_utility_tools(context, registry);
+     add_collaboration_tools(context, registry);
++    add_semantic_parallel_tool(context, registry);
++}
++
++/// SemServe control-plane handshake tool (experiment-gated by env).
++///
++/// `report_frontier_state` is registered only when `CODEX_SEMANTIC_PARALLEL=1`.
++/// Handshake rounds keep the rest of the tool catalog untouched (F-arm
++/// tool-set discipline: never flip the full catalog during the handshake).
++#[instrument(level = "trace", skip_all)]
++fn add_semantic_parallel_tool(_context: &CoreToolPlanContext<'_>, registry: &mut ToolRegistry) {
++    if crate::semantic_parallel::HandshakeConfig::from_env().enabled {
++        registry.add_with_exposure(
++            crate::tools::handlers::report_frontier_state::ReportFrontierStateHandler,
++            ToolExposure::Direct,
++        );
++        registry.add_with_exposure(
++            crate::tools::handlers::report_frontier_state::ChooseExecutionModeV2Handler,
++            ToolExposure::Direct,
++        );
++    }
+ }
+ 
+ fn standalone_web_search_enabled(turn_context: &TurnContext, model_info: &ModelInfo) -> bool {
+diff --git a/core/src/session/session.rs b/core/src/session/session.rs
+--- a/core/src/session/session.rs
++++ b/core/src/session/session.rs
+@@ -1054,6 +1054,11 @@
+             thread_extension_init,
+         );
+         thread_extension_data.insert(crate::context::GuardianReviewEvidence::default());
++        thread_extension_data.insert(crate::semantic_parallel::HandshakeShared {
++            runtime_branch: session_configuration.session_source.get_agent_path()
++                .is_some_and(|path| path.as_str().split('/').any(|name| name.starts_with("sp_"))),
++            ..Default::default()
++        });
+         // Kick off independent async setup tasks in parallel to reduce startup latency.
+         //
+         // - initialize thread persistence with new or resumed session info
+diff --git a/core/src/session/world_state.rs b/core/src/session/world_state.rs
+--- a/core/src/session/world_state.rs
++++ b/core/src/session/world_state.rs
+@@ -20,6 +20,7 @@
+ use crate::context::world_state::PersistentModeState;
+ use crate::context::world_state::PluginsInstructionsState;
+ use crate::context::world_state::RealtimeState;
++use crate::context::world_state::SemanticParallelFrontierState;
+ use crate::context::world_state::ToolsState;
+ use crate::context::world_state::TopLevelToolsState;
+ use crate::context::world_state::WorldState;
+@@ -429,6 +430,14 @@
+                     .as_ref(),
+             ));
+         }
++        // SemServe control-plane handshake section: H3A report request
++        // (Standalone), RUNTIME_PARALLEL_OFFER_V2 (Mergeable), join receipt.
++        let sp_frontier = crate::semantic_parallel::frontier_snapshot_for_step(
++            self.services
++                .thread_extension_data
++                .get::<crate::semantic_parallel::HandshakeShared>(),
++        );
++        world_state.add_section(SemanticParallelFrontierState::new(sp_frontier));
+         Ok(world_state)
+     }
+ }
+diff --git a/core/src/session/turn.rs b/core/src/session/turn.rs
+--- a/core/src/session/turn.rs
++++ b/core/src/session/turn.rs
+@@ -606,7 +606,12 @@
+                 }
+                 .instrument(trace_span!("run_turn.collect_post_sampling_state"))
+                 .await;
+-                let needs_follow_up = model_needs_follow_up || has_pending_input;
++                let needs_follow_up = model_needs_follow_up
++                    || has_pending_input
++                    || crate::semantic_parallel::unresolved_offer_needs_follow_up(
++                        &sess,
++                        model_needs_follow_up,
++                    );
+                 let token_limit_reached = token_status.token_limit_reached;
+ 
+                 super::async_compaction::maybe_start(
+@@ -1696,6 +1701,7 @@
+         output_schema_strict: !crate::guardian::is_basic_session_source(
+             &turn_context.session_source,
+         ),
++        tool_choice: None,
+         cyber_access_program: turn_context.cyber_access_program,
+     }
+ }
+@@ -1773,6 +1779,10 @@
+             base_instructions.clone(),
+             incremental_tools,
+         );
++        // SP control-plane handshake round: when the handshake is pending,
++        // this rewrites the prompt into the C2->H2->H3->C1 reporter view and
++        // enforces the H3A report-only round rules.
++        crate::semantic_parallel::prepare_handshake_prompt(&sess, &mut prompt);
+         let responses_metadata = sess
+             .responses_metadata(step_context.as_ref(), CodexResponsesRequestKind::Turn)
+             .await;
+diff --git a/core/src/tools/router.rs b/core/src/tools/router.rs
+--- a/core/src/tools/router.rs
++++ b/core/src/tools/router.rs
+@@ -375,6 +375,18 @@
+ 
+         // Keep the legacy ToolInvocation.turn field tied to the same request state until handlers migrate.
+         let turn = Arc::clone(&step_context.turn);
++        // SP control-plane trigger: capture the tool identity and arguments
++        // before dispatch so tool state changes can drive the handshake.
++        let sp_session = Arc::clone(&session);
++        let sp_tool_name = tool_name.clone();
++        let sp_arguments = match &payload {
++            ToolPayload::Function { arguments } => serde_json::from_str(arguments)
++                .unwrap_or_else(|_| serde_json::json!({"unparsed_arguments": arguments})),
++            ToolPayload::Custom { input } => serde_json::json!({"patch": input}),
++            ToolPayload::ToolSearch { arguments } => serde_json::json!({"query": arguments.query}),
++        };
++        crate::semantic_parallel::authorize_tool(&sp_session, &sp_tool_name)
++            .map_err(FunctionCallError::RespondToModel)?;
+         let invocation = ToolInvocation {
+             session,
+             turn,
+@@ -387,9 +399,20 @@
+             payload,
+         };
+ 
+-        self.registry
++        let result = self
++            .registry
+             .dispatch_any_with_state(invocation, call_state)
+-            .await
++            .await;
++        if let Ok(output) = &result {
++            crate::semantic_parallel::on_tool_state_change(
++                &sp_session,
++                &sp_tool_name,
++                &sp_arguments,
++                &output.result.log_output(),
++                output.result.success_for_logging(),
++            );
++        }
++        result
+     }
+ }
+ 
+diff --git a/core/src/client_common.rs b/core/src/client_common.rs
+--- a/core/src/client_common.rs
++++ b/core/src/client_common.rs
+@@ -38,6 +38,10 @@
+     /// Whether the Responses API should strictly validate `output_schema`.
+     pub output_schema_strict: bool,
+ 
++    /// Forced tool choice for this prompt (SP handshake rounds force
++    /// `report_frontier_state`; `None` = "auto").
++    pub(crate) tool_choice: Option<Value>,
++
+     pub(crate) cyber_access_program: Option<codex_protocol::turn_input::CyberAccessProgram>,
+ }
+ 
+@@ -50,6 +54,7 @@
+             base_instructions: BaseInstructions::default(),
+             output_schema: None,
+             output_schema_strict: true,
++            tool_choice: None,
+             cyber_access_program: None,
+         }
+     }
+diff --git a/core/src/client.rs b/core/src/client.rs
+--- a/core/src/client.rs
++++ b/core/src/client.rs
+@@ -1113,7 +1113,10 @@
+             model: model_info.slug.clone(),
+             input,
+             tools,
+-            tool_choice: "auto".to_string(),
++            tool_choice: prompt
++                .tool_choice
++                .clone()
++                .unwrap_or_else(|| serde_json::Value::String("auto".to_string())),
+             parallel_tool_calls: prompt.parallel_tool_calls && !model_info.use_responses_lite,
+             reasoning: Some(reasoning),
+             store: false,
+diff --git a/core/src/compact_remote_v2_attempt.rs b/core/src/compact_remote_v2_attempt.rs
+--- a/core/src/compact_remote_v2_attempt.rs
++++ b/core/src/compact_remote_v2_attempt.rs
+@@ -181,6 +181,7 @@
+         base_instructions,
+         output_schema: None,
+         output_schema_strict: true,
++        tool_choice: None,
+         cyber_access_program: turn_context.cyber_access_program,
+     };
+ 
+diff --git a/core/src/client_common_tests.rs b/core/src/client_common_tests.rs
+--- a/core/src/client_common_tests.rs
++++ b/core/src/client_common_tests.rs
+@@ -1,4 +1,4 @@
+-use codex_api::OpenAiVerbosity;
++﻿use codex_api::OpenAiVerbosity;
+ use codex_api::ResponsesApiRequest;
+ use codex_api::TextControls;
+ use codex_api::create_text_param_for_request;
+@@ -116,7 +116,7 @@
+         model: "gpt-5.4".to_string(),
+         input,
+         tools: Some(empty_tools().into()),
+-        tool_choice: "auto".to_string(),
++        tool_choice: serde_json::json!("auto"),
+         parallel_tool_calls: true,
+         reasoning: None,
+         store: false,
+@@ -163,7 +163,7 @@
+         model: "gpt-5.4".to_string(),
+         input,
+         tools: Some(empty_tools().into()),
+-        tool_choice: "auto".to_string(),
++        tool_choice: serde_json::json!("auto"),
+         parallel_tool_calls: true,
+         reasoning: None,
+         store: false,
+@@ -224,7 +224,7 @@
+         model: "gpt-5.4".to_string(),
+         input,
+         tools: Some(empty_tools().into()),
+-        tool_choice: "auto".to_string(),
++        tool_choice: serde_json::json!("auto"),
+         parallel_tool_calls: true,
+         reasoning: None,
+         store: false,
+@@ -248,7 +248,7 @@
+         model: "gpt-5.4".to_string(),
+         input: vec![],
+         tools: Some(empty_tools().into()),
+-        tool_choice: "auto".to_string(),
++        tool_choice: serde_json::json!("auto"),
+         parallel_tool_calls: true,
+         reasoning: None,
+         store: false,
+diff --git a/core/src/client_tool_metadata_tests.rs b/core/src/client_tool_metadata_tests.rs
+--- a/core/src/client_tool_metadata_tests.rs
++++ b/core/src/client_tool_metadata_tests.rs
+@@ -1,4 +1,4 @@
+-use super::*;
++﻿use super::*;
+ use codex_api::ResponseCreateWsRequest;
+ use codex_api::ResponsesApiRequest;
+ use codex_api::ResponsesWsRequest;
+@@ -15,7 +15,7 @@
+ fn request() -> ResponsesApiRequest {
+     request_with_metadata(&json!({
+         "provider": "x".repeat(16 * 1024),
+-        "openai/resource_access": {"resources": ["é".repeat(4 * 1024)]},
++        "openai/resource_access": {"resources": ["茅".repeat(4 * 1024)]},
+     }))
+ }
+ 
+@@ -46,7 +46,7 @@
+         model: "test".to_string(),
+         input: vec![output],
+         tools: None,
+-        tool_choice: "auto".to_string(),
++        tool_choice: serde_json::json!("auto"),
+         parallel_tool_calls: true,
+         reasoning: None,
+         store: false,
+@@ -88,12 +88,12 @@
+             assert_eq!(
+                 metadata,
+                 &json!({
+-                    "openai/resource_access": {"resources": ["é".repeat(4 * 1024)]},
++                    "openai/resource_access": {"resources": ["茅".repeat(4 * 1024)]},
+                 })
+             );
+         } else if overage == 20 * 1024 {
+             let resource_only = request_with_metadata_and_source(
+-                &json!({"openai/resource_access": {"resources": ["é".repeat(4 * 1024)]}}),
++                &json!({"openai/resource_access": {"resources": ["茅".repeat(4 * 1024)]}}),
+                 /*with_source*/ false,
+             )
+             .input;
+diff --git a/codex-api/src/common.rs b/codex-api/src/common.rs
+--- a/codex-api/src/common.rs
++++ b/codex-api/src/common.rs
+@@ -286,7 +286,10 @@
+     pub input: Vec<ResponseItem>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub tools: Option<ResponsesApiTools>,
+-    pub tool_choice: String,
++    /// "auto"/"none"/"required" as a string, or a forced function object such
++    /// as `{"type":"function","function":{"name":...}}`.
++    #[serde(default = "default_tool_choice")]
++    pub tool_choice: Value,
+     pub parallel_tool_calls: bool,
+     pub reasoning: Option<Reasoning>,
+     pub store: bool,
+@@ -301,6 +304,10 @@
+     pub client_metadata: Option<HashMap<String, String>>,
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub access_programs: Option<AccessPrograms>,
++}
++
++fn default_tool_choice() -> Value {
++    Value::String("auto".to_string())
+ }
+ 
+ impl<'a> From<&'a ResponsesApiRequest> for ResponseCreateWsRequest<'a> {
+@@ -340,7 +347,7 @@
+     pub input: &'a [ResponseItem],
+     #[serde(skip_serializing_if = "Option::is_none")]
+     pub tools: Option<&'a RawValue>,
+-    pub tool_choice: &'a str,
++    pub tool_choice: &'a Value,
+     pub parallel_tool_calls: bool,
+     pub reasoning: Option<&'a Reasoning>,
+     pub store: bool,
+diff --git a/codex-api/src/endpoint/responses_websocket.rs b/codex-api/src/endpoint/responses_websocket.rs
+--- a/codex-api/src/endpoint/responses_websocket.rs
++++ b/codex-api/src/endpoint/responses_websocket.rs
+@@ -1,4 +1,4 @@
+-use crate::auth::SharedAuthProvider;
++﻿use crate::auth::SharedAuthProvider;
+ use crate::common::ResponseEvent;
+ use crate::common::ResponseInterrupt;
+ use crate::common::ResponseStream;
+@@ -1073,7 +1073,7 @@
+                 )
+                 .into(),
+             ),
+-            tool_choice: "auto".to_string(),
++            tool_choice: serde_json::json!("auto"),
+             parallel_tool_calls: true,
+             reasoning: None,
+             store: false,
+diff --git a/codex-api/tests/clients.rs b/codex-api/tests/clients.rs
+--- a/codex-api/tests/clients.rs
++++ b/codex-api/tests/clients.rs
+@@ -1,4 +1,4 @@
+-#![allow(clippy::expect_used)]
++﻿#![allow(clippy::expect_used)]
+ use std::sync::Arc;
+ use std::sync::Mutex;
+ use std::time::Duration;
+@@ -346,7 +346,7 @@
+             internal_chat_message_metadata_passthrough: None,
+         }],
+         tools: Some(empty_tools().into()),
+-        tool_choice: "auto".into(),
++        tool_choice: serde_json::json!("auto"),
+         parallel_tool_calls: false,
+         reasoning: None,
+         store: false,
+@@ -402,7 +402,7 @@
+             internal_chat_message_metadata_passthrough: None,
+         }],
+         tools: None,
+-        tool_choice: "auto".into(),
++        tool_choice: serde_json::json!("auto"),
+         parallel_tool_calls: false,
+         reasoning: None,
+         store: false,
+@@ -492,7 +492,7 @@
+         model: "gpt-test".into(),
+         input: Vec::new(),
+         tools: Some(empty_tools().into()),
+-        tool_choice: "auto".into(),
++        tool_choice: serde_json::json!("auto"),
+         parallel_tool_calls: false,
+         reasoning: None,
+         store: false,
+@@ -617,7 +617,7 @@
+             internal_chat_message_metadata_passthrough: None,
+         }],
+         tools: Some(empty_tools().into()),
+-        tool_choice: "auto".into(),
++        tool_choice: serde_json::json!("auto"),
+         parallel_tool_calls: false,
+         reasoning: None,
+         store: true,
+diff --git a/ext/guardian-v2/src/async_scorer/sampler.rs b/ext/guardian-v2/src/async_scorer/sampler.rs
+--- a/ext/guardian-v2/src/async_scorer/sampler.rs
++++ b/ext/guardian-v2/src/async_scorer/sampler.rs
+@@ -1,4 +1,4 @@
+-//! Builds tool-less risk requests and publishes the first classifier output.
++﻿//! Builds tool-less risk requests and publishes the first classifier output.
+ //! Both transports share request identity, retry, cancellation, and output handling.
+ 
+ mod connection_pool;
+@@ -246,7 +246,7 @@
+             model: MODEL.to_owned(),
+             input,
+             tools: None,
+-            tool_choice: "none".to_owned(),
++            tool_choice: serde_json::json!("none"),
+             parallel_tool_calls: false,
+             reasoning: Some(Reasoning {
+                 effort: Some(request.reasoning_effort.clone()),

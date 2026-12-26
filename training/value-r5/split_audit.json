@@ -1,0 +1,92 @@
+{
+  "epochs": [
+    {
+      "epoch": 1,
+      "subset": 1,
+      "rows": 280,
+      "positive": 224,
+      "negative": 56,
+      "updates": 35,
+      "unique_families": 32
+    },
+    {
+      "epoch": 2,
+      "subset": 2,
+      "rows": 280,
+      "positive": 224,
+      "negative": 56,
+      "updates": 35,
+      "unique_families": 32
+    },
+    {
+      "epoch": 3,
+      "subset": 3,
+      "rows": 280,
+      "positive": 224,
+      "negative": 56,
+      "updates": 35,
+      "unique_families": 32
+    },
+    {
+      "epoch": 4,
+      "subset": 4,
+      "rows": 280,
+      "positive": 224,
+      "negative": 56,
+      "updates": 35,
+      "unique_families": 32
+    },
+    {
+      "epoch": 5,
+      "subset": 1,
+      "rows": 280,
+      "positive": 224,
+      "negative": 56,
+      "updates": 35,
+      "unique_families": 32
+    },
+    {
+      "epoch": 6,
+      "subset": 2,
+      "rows": 280,
+      "positive": 224,
+      "negative": 56,
+      "updates": 35,
+      "unique_families": 32
+    },
+    {
+      "epoch": 7,
+      "subset": 3,
+      "rows": 280,
+      "positive": 224,
+      "negative": 56,
+      "updates": 35,
+      "unique_families": 32
+    },
+    {
+      "epoch": 8,
+      "subset": 4,
+      "rows": 280,
+      "positive": 224,
+      "negative": 56,
+      "updates": 35,
+      "unique_families": 32
+    }
+  ],
+  "distinct_frontiers": 448,
+  "simulated": true,
+  "positive_sources": 224,
+  "negative_sources": 224,
+  "families": 32,
+  "training_presentations": 2240,
+  "holdout_prompt_overlap": 0,
+  "source_sha": "a9edfbabceff8426b9699c120d3bc9f5abc664bef6e498a83b8e0899d1efbc05",
+  "fold_sha": [
+    "353c0f00bad847e44192899e07b8bf4a425b5cbaba8bc83fd6f419681b4212ad",
+    "a5f5fa4f33f1f637109eac21767f020c7da3367d0df8b2c97770d2db6f677d12",
+    "355270e955ec266071016dfecb8099afaefb3bcf0cdfc17198c893724966c6e6",
+    "c737d187782cf700b395ae8c2080bd3cf129dd9d86516cee5c24c6b816794a39"
+  ],
+  "inherited_validation_unchanged": true,
+  "audit_scope": "Training pool, frozen validation, and epoch schedule; paper diagnostic stored separately"
+}

@@ -1,0 +1,14 @@
+- insert:
+    - id: sempu-desktop
+      name: dsh-plugin-sempu
+      config:
+        enabled: true
+        controlMode: independent
+        requirePlan: true
+        maxParallelism: 8
+        maxSubtasks: 8
+        maxExpansions: 2
+        controlTimeoutMs: 90000
+        shadowEnabled: true
+        maxConcurrentWaves: 1
+        timeoutMs: 180000

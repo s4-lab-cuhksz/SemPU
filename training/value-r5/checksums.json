@@ -1,0 +1,23 @@
+{
+  "models/qwen3-8b-value/adapter_config.json": "533c0d4dd6bf57684242f6e30f8eb453c422e88b2ef420ad5486829042a9742a",
+  "models/qwen3-8b-value/adapter_model.safetensors": "1168b889428cca809fd7eb075fd07485a2272fdbaff51bd0fc1590ea2ef6e1f7",
+  "models/qwen3-8b-value/manifest.json": "97f220a2e2985a737c35749a7b9fe505755f16d59159527c89aea82048ae6d0b",
+  "models/qwen3-8b-value/predict.py": "141f873bc8a60ef2cd137d5590cdeca3688d6245f58fd874afa5b31e00f00d82",
+  "models/qwen3-8b-value/README.md": "78bc0037b2a6e035b9f3f4c9f7798e8cb1b2750c3d43ecccb64ab3520b5a2e6c",
+  "training/value-r5/data/annotations.jsonl": "bae7ac1476ee3e53803edb63c69d85267d2984ac186a0a329d476b5a0d0fd247",
+  "training/value-r5/data/contrast_pairs.csv": "55e7814e8eb94a4ae762c4becac9570111bb8c11d9409e63e4af50fa40ead0cd",
+  "training/value-r5/data/train.messages.jsonl": "a9edfbabceff8426b9699c120d3bc9f5abc664bef6e498a83b8e0899d1efbc05",
+  "training/value-r5/data/validation.messages.jsonl": "0642a95606b94f4f670f9613539f910898762971a80b2c2658d97b20ff8a6e7b",
+  "training/value-r5/evaluation/paper-diagnostic-31.json": "f9a9a511a8d0bb7e4922b9a69f7f4a61991ff469e048dbc96f9bb04565c23a09",
+  "training/value-r5/order.json": "813926a8c19dd51dc128ff7a56c7840d28c5d00f1f2f71e51ce6f5d0095e0cb7",
+  "training/value-r5/pilot_common.py": "91cc5fc7a8bc1ebaed6d619760f29f4b68c64219981be50172762845e59d5abe",
+  "training/value-r5/README.md": "2d2adfcdf528baa06a3668366f0376495c1797714c5341ef6a42cffd0d91e1f4",
+  "training/value-r5/selection.json": "bc9377b849b362880465f03344cc9253c4db21ae0d32c6b4a703b2d9f856a5ca",
+  "training/value-r5/split_audit.json": "0ac90446ae0003b2093172a58e338514f186e524d9636c638f0b1eba83f9d985",
+  "training/value-r5/stage_run.py": "55d97750d37613a90900951642465a59c1cb4dda9e39d3d10b065d9d0f14eaab",
+  "training/value-r5/system.txt": "21d57a2b4ca622ec559727d1973c57c9fc3609a25d749f80e13d444364085d7e",
+  "training/value-r5/train_reference.py": "722527f5e536ec886d77ded93fb7a1685d41634617b1b4d9b9965c12188dc8b8",
+  "training/value-r5/training_config.json": "eeeaf32a0abdca41f3894c59a5a8fc590a42c1847865811499a066067137e237",
+  "training/value-r5/training_loss.csv": "dbee2ac8449dde273b59d0ff9f45a09ed5b3e7c38409b1111daac8232c9eb682",
+  "training/value-r5/verify_dataset.py": "87b67032bb4103a049af8e7470df79ce7134249be791ac4ae6ea026840800e47"
+}

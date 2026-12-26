@@ -1,0 +1,11 @@
+{
+  "id": "dsh-sp-http10-metered-uncapped-v1",
+  "globalHttp": 10,
+  "perTrialHttp": 10,
+  "trialUsd": null,
+  "batchUsd": null,
+  "parentTrialUsd": null,
+  "parentReservedUsd": null,
+  "criticTrialUsd": null,
+  "criticAllocatedUsd": null
+}

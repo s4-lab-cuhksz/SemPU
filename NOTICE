@@ -1,0 +1,30 @@
+SemPU
+Copyright 2026 SemPU Authors
+
+Codex CLI integration
+
+The SemPU Authors modified the Codex CLI integration to support frontier
+reports, plan validation and concurrent execution. The adapter targets
+OpenAI Codex revision 6aaac694803004a63c6f393d153c96d22521a6b9.
+The original license and notices are preserved in the source distribution
+under adapters/codex-cli/upstream/LICENSE and adapters/codex-cli/upstream/NOTICE.
+
+OpenAI Codex
+Copyright 2025 OpenAI
+
+This project includes code derived from [Ratatui](https://github.com/ratatui/ratatui), licensed under the MIT license.
+Copyright (c) 2016-2022 Florian Dehau
+Copyright (c) 2023-2025 The Ratatui Developers
+
+Nanobot integration
+
+Copyright (c) 2025-present Xubin Ren and the nanobot contributors
+Nanobot is available under the MIT License. See
+adapters/nanobot/portable/LICENSES/Nanobot-MIT.txt for the license text and
+adapters/nanobot/portable/NOTICE.md for component attribution.
+
+Parallel-value model
+
+The SemPU Authors trained the R5 LoRA adapter on Qwen/Qwen3-8B,
+revision b968826d9c46dd6066d109eabc6255188de91218. The base model is
+available separately at https://huggingface.co/Qwen/Qwen3-8B.

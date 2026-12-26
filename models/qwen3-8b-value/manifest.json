@@ -1,0 +1,18 @@
+{
+  "model_version": "R5",
+  "checkpoint": "checkpoint-105",
+  "selected_epoch": 3,
+  "selected_step": 105,
+  "base_model": "Qwen/Qwen3-8B",
+  "base_revision": "b968826d9c46dd6066d109eabc6255188de91218",
+  "input_schema": "semserve.value8b.compact.v1",
+  "output_fields": [
+    "worth_parallel"
+  ],
+  "training_pool": 448,
+  "validation": 43,
+  "selected_unique_frontiers": 392,
+  "selected_presentations": 840,
+  "adapter_sha256": "1168b889428cca809fd7eb075fd07485a2272fdbaff51bd0fc1590ea2ef6e1f7",
+  "paper_evaluation": "../../training/value-r5/evaluation/paper-diagnostic-31.json"
+}

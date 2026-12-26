@@ -1,0 +1,3 @@
+# Keep the attested solver and controller bytes intact across checkout platforms.
+/runtime/** -text
+/sp/** -text

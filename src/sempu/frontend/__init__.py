@@ -1,0 +1,1 @@
+"""SemPU frontend components."""

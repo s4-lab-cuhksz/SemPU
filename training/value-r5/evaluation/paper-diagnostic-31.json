@@ -1,0 +1,20 @@
+{
+  "schema": "sempu.value.r5.paper-diagnostic.v1",
+  "model_version": "R5",
+  "selected_checkpoint": "checkpoint-105",
+  "source": "Author-confirmed paper diagnostic; manuscript parallel-value table",
+  "record_scope": "aggregate counts; not a new inference run",
+  "per_frontier_inputs_included": false,
+  "total": 31,
+  "beneficial": 15,
+  "low_value": 16,
+  "tp": 15,
+  "fn": 0,
+  "tn": 9,
+  "fp": 7,
+  "invalid": 0,
+  "decision_accuracy": 0.7741935483870968,
+  "beneficial_acceptance_rate": 1.0,
+  "low_value_rejection_rate": 0.5625,
+  "format_validity": 1.0
+}

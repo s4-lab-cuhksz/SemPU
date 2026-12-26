@@ -1,0 +1,6 @@
+# Preserve the byte-level locks used by the R5 artifact verifier.
+training/value-r5/** text eol=lf
+models/qwen3-8b-value/*.json text eol=lf
+models/qwen3-8b-value/*.md text eol=lf
+models/qwen3-8b-value/*.py text eol=lf
+*.safetensors binary

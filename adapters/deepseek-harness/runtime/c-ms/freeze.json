@@ -1,0 +1,18 @@
+{
+  "schemaVersion": 1,
+  "stage": "M0",
+  "dshPackageVersion": "0.2.1-rc.2",
+  "dshPublicationCommit": "c31818a6f5581ff86b42619a71c4fc391a84ee1f",
+  "dshUpstreamCommit": "687f282e8625c6b8d11ff58211a90524be2e4317",
+  "imageId": "sha256:e6ac7db555c78cd2a05781b54bd4794d3225abe1ba5b5e1d32aa8ab8da84ebf4",
+  "profileFileSha256": {
+    "agent-team-defaults.json": "928d94850edb39ccfda6627e363ba4550388d5805760a7148949ee690da66a87",
+    "cordis.patch.yml": "2b93cc2dd52b5e27165ed62f3ff597b10634fc1d294789faff8588681775c7ae",
+    "cordis.yml": "ec0f4fcdea50a3611eea710b2b850a842d11c5ecd01f5d1385d5c7b3cca82032",
+    "package.json": "8b5ad49863c1b296c6b94fc47e382de91687c288b2e638eed60e796b948c4be7"
+  },
+  "spCommit": "109a65444b3d4884fe92ec9e1c543b85df34e95d",
+  "archiveBatch": "20261121-v21-cms30-v1",
+  "g1Enabled": true,
+  "archiveSourceSha256": "9432d05d2f0eaa89eec6a17ea719565df915bac0b14933c23f6fb072b4314734"
+}
