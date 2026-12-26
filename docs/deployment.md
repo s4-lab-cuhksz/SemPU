@@ -16,14 +16,14 @@ The container in the README uses Python 3.12 and runs as UID 10001. Give this us
 
 ## Native parallel execution
 
-Configure two chat-completions roles. `MODEL_BASE_URL` is the service root ending in `/v1`. `SEMPU_PREDICTOR_ENDPOINT` is the full predictor URL ending in `/chat/completions`. The predictor returns `{"worth_parallel":true,"reason":"..."}`. The runtime validates candidates and sets the admissible width.
+Configure two chat-completions roles. `MODEL_BASE_URL` is the task service root ending in `/v1`. [Serve the R5 LoRA](../models/qwen3-8b-value#serving-r5) on the prediction host and set `SEMPU_PREDICTOR_ENDPOINT` to its full URL ending in `/v1/chat/completions`. The default model, `Qwen3-8B-R5`, receives a compact projection of the verified frontier and returns `{"worth_parallel":true}` or `{"worth_parallel":false}`. The runtime retains the full evidence ledger, applies safety checks and sets the admissible width.
 
 ```sh
 # Set the URLs, keys and model IDs for your services in your shell.
 # The input workspace contains the user's task files and public requirements.
 docker run --rm --env-file deploy/native.env \
   -e MODEL_BASE_URL -e MODEL_NAME -e MODEL_API_KEY \
-  -e SEMPU_PREDICTOR_ENDPOINT -e SEMPU_PREDICTOR_MODEL -e SEMPU_PREDICTOR_API_KEY \
+  -e SEMPU_PREDICTOR_ENDPOINT -e SEMPU_PREDICTOR_API_KEY \
   -e SEMPU_SUMMARY_BASE_URL -e SEMPU_SUMMARY_MODEL -e SEMPU_SUMMARY_API_KEY \
   -v "$PWD/workspace:/workspace" sempu:rc \
   'Implement the requirements in the workspace' --workspace /workspace \
@@ -32,7 +32,9 @@ docker run --rm --env-file deploy/native.env \
   --trace-path /workspace/.sempu/events.jsonl
 ```
 
-Use addresses reachable from the container. The task model must support OpenAI-compatible tool calls. The native task transport requests thinking off. V51 used Qwen3-32B for value prediction. The bundled [Qwen3-8B R5 LoRA](../models/qwen3-8b-value) takes a compact frontier and emits a boolean decision. Its guide covers loading the base model and the input and output differences with the native `value_v2` service. Changing the model ID alone leaves those differences unresolved.
+Use addresses reachable from the container. The task model must support OpenAI-compatible tool calls. The native task transport requests thinking off. Starting the agent does not start a GPU service. A failed prediction or invalid reply cannot authorize a wave.
+
+For a custom R5 service alias, pass `--predictor-model ALIAS --predictor-protocol r5`. For the historical V51 predictor, pass `--predictor-model Qwen3-32B --predictor-protocol value_v2`. Legacy model IDs retain the cumulative input and required `reason` field by default. The corresponding environment variables are `SEMPU_PREDICTOR_MODEL` and `SEMPU_PREDICTOR_PROTOCOL`. Clear old overrides when switching to the default.
 
 The native profile implements H3 through an evidence snapshot plus appended deltas. It checks a 131,072-character final budget, rebuilds after 12 effective delta batches, and schedules C4 summarization every four successful report commits. The auxiliary role also compresses long business narration. Set its base URL, model and key to use a separate service. Otherwise it uses the task service. The root report receives the projection and business execution retains its own message history.
 
@@ -50,7 +52,7 @@ git apply profiles/glm-low/runtime.patch
 docker build -t sempu:glm-low .
 ```
 
-Use the native launch example with the new tag, `MODEL_BASE_URL=https://open.bigmodel.cn/api/paas/v4`, `MODEL_NAME=glm-5.3`, your `MODEL_API_KEY`, and the container flags `-e SEMSERVE_HANDSHAKE_BATCHING=1 -e AGENT_RUNTIME_FORBID_REASONING=false -e AGENT_RUNTIME_REASONING_MODE=on`. The executor adapter writes `thinking.type=enabled` and `reasoning_effort=low` on the outgoing GLM request. Set the separate summary model endpoint and credentials for this profile. Once the patched package is installed, run `python profiles/glm-low/check.py` to check the wire configuration offline.
+Use the native launch example with the new tag, `MODEL_BASE_URL=https://open.bigmodel.cn/api/paas/v4`, `MODEL_NAME=glm-5.3`, your `MODEL_API_KEY`, and the container flags `-e SEMSERVE_HANDSHAKE_BATCHING=1 -e AGENT_RUNTIME_FORBID_REASONING=false -e AGENT_RUNTIME_REASONING_MODE=on -e SEMSERVE_GLM_REASONING_EFFORT=low`. The executor adapter writes `thinking.type=enabled` and `reasoning_effort=low` on the outgoing GLM request. Set the separate summary model endpoint and credentials for this profile. Once the patched package is installed, run `python profiles/glm-low/check.py` to check the wire configuration offline.
 
 ## Provenance and scope
 

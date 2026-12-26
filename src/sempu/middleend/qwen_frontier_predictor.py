@@ -1,8 +1,7 @@
-"""Qwen3-32B proxy for the SemServe three-head frontier classifier.
+"""Qwen frontier predictors for the native runtime.
 
-The online input is cumulative Hybrid + Knowledge v4. Runtime-verified tool
-facts are accumulated and deduplicated locally; executor-reported state deltas
-are advisory and never replace real tool evidence.
+R5 consumes only the admitted frontier. The earlier value_v2 and three-head
+interfaces use cumulative Hybrid + Knowledge v4.
 """
 
 from __future__ import annotations
@@ -23,6 +22,7 @@ from sempu.frontend.classifier_state_memory import (
     compact_tool_delta,
     is_validation_command,
 )
+from sempu.middleend import r5
 from sempu.middleend.parallel_control_v2 import DecisionContextV2, PredictionV2, VALUE_ONLY_MODEL_SUFFIX
 from sempu.frontend.dynamic_frontier import MAX_FRONTIER_CANDIDATES, canonical_work_unit_id, g1_enabled
 
@@ -635,12 +635,14 @@ def project_branch_profiles(model_input: dict[str, Any], *, include: bool) -> No
         reported["latest_delta"] = _without_profile_delta(reported["latest_delta"])
 
 
-class Qwen32BFrontierPredictor:
+class QwenFrontierPredictor:
     def __init__(
         self,
         *,
         endpoint: str = "http://127.0.0.1:39232/v1/chat/completions",
-        model: str = "Qwen3-32B",
+        model: str = r5.MODEL,
+        task_model: str = "agent-auto",
+        task_thinking: str = "off",
         audit_path: str | Path | None = None,
         timeout_seconds: float = 120.0,
         api_key: str = "",
@@ -650,13 +652,14 @@ class Qwen32BFrontierPredictor:
     ) -> None:
         self.endpoint = endpoint
         self.model = model
+        self.task_model = task_model
+        self.task_thinking = task_thinking
         self.audit_path = Path(audit_path) if audit_path is not None else None
         self.timeout_seconds = timeout_seconds
         self.api_key = api_key
         self.portable_openai_compatible = portable_openai_compatible
-        self.output_mode = (output_mode if output_mode is not None
-                            else os.environ.get("SEMSERVE_QWEN_PREDICTOR_OUTPUT", VALUE_ONLY_OUTPUT_MODE))
-        if self.output_mode not in {"three_heads", VALUE_ONLY_OUTPUT_MODE}:
+        self.output_mode = output_mode or ("r5" if model == r5.MODEL else VALUE_ONLY_OUTPUT_MODE)
+        if self.output_mode not in {"r5", "three_heads", VALUE_ONLY_OUTPUT_MODE}:
             raise ValueError(f"Unknown Qwen predictor output mode: {self.output_mode}")
         self.include_branch_profiles = (
             branch_profiles_enabled() if include_branch_profiles is None else include_branch_profiles
@@ -667,6 +670,9 @@ class Qwen32BFrontierPredictor:
             self.audit_path.parent.mkdir(parents=True, exist_ok=True)
 
     def build_input(self, context: DecisionContextV2) -> dict[str, Any]:
+        if self.output_mode == "r5":
+            return r5.packet(context, task_model=self.task_model, thinking=self.task_thinking,
+                             include_profiles=self.include_branch_profiles)
         key = (context.run_id, context.scope_id)
         with self._lock:
             state = self._runtime_states.setdefault(key, RuntimeClassifierState())
@@ -697,19 +703,23 @@ class Qwen32BFrontierPredictor:
     def predict(self, context: DecisionContextV2) -> PredictionV2:
         model_input = self.build_input(context)
         input_json = canonical(model_input)
-        value_only = self.output_mode == VALUE_ONLY_OUTPUT_MODE
-        schema_name, schema = ("semserve_parallel_value_v2", VALUE_SCHEMA) if value_only else (
-            "semserve_mlp_three_heads", HEAD_SCHEMA
-        )
+        is_r5 = self.output_mode == "r5"
+        value_only = is_r5 or self.output_mode == VALUE_ONLY_OUTPUT_MODE
+        if is_r5:
+            schema_name, schema, prompt, limit = "sempu_value_r5", r5.OUTPUT_SCHEMA, r5.SYSTEM, 32
+        elif value_only:
+            schema_name, schema, prompt, limit = "semserve_parallel_value_v2", VALUE_SCHEMA, VALUE_SYSTEM_PROMPT, 160
+        else:
+            schema_name, schema, prompt, limit = "semserve_mlp_three_heads", HEAD_SCHEMA, current_system_prompt(), 96
         body = {
             "model": self.model,
             "messages": [
-                {"role": "system", "content": VALUE_SYSTEM_PROMPT if value_only else current_system_prompt()},
+                {"role": "system", "content": prompt},
                 {"role": "user", "content": input_json},
             ],
             "temperature": 0,
             "top_p": 1,
-            "max_tokens": 160 if value_only else 96,
+            "max_tokens": limit,
             "stream": False,
             "chat_template_kwargs": {"enable_thinking": False},
             "response_format": {
@@ -745,18 +755,32 @@ class Qwen32BFrontierPredictor:
         try:
             with urllib.request.urlopen(request, timeout=self.timeout_seconds) as response:
                 response_data = json.loads(response.read().decode("utf-8"))
-            raw_content = response_data["choices"][0]["message"].get("content") or ""
+            choice = response_data["choices"][0]
+            raw_content = choice["message"].get("content") or ""
+            if is_r5:
+                if response_data.get("model", self.model) != self.model:
+                    raise ValueError("R5 endpoint returned a different model ID")
+                if choice.get("finish_reason", "stop") != "stop":
+                    raise ValueError("Incomplete R5 decision")
             if value_only:
-                raw_value = parse_parallel_value(raw_content)
+                raw_value = r5.parse_decision(raw_content) if is_r5 else parse_parallel_value(raw_content)
                 # Internal compatibility with the existing safety checks.
                 heads = {"action": "parallel_ready" if raw_value["worth_parallel"] else "serial",
                          "width": "2", "workload": "medium"}
             else:
                 raw_heads = parse_three_heads(raw_content)
                 heads = raw_heads
-            admitted_heads, constraint_reasons = apply_runtime_prediction_constraints(
-                heads, model_input
-            )
+            guard_input = model_input
+            if is_r5:
+                # The compact model packet must never replace the control ledger.
+                verified = context.frontier_memory["verified_classifier_state"]
+                guard_input = {
+                    "original_task": context.task,
+                    "current_frontier": verified["dynamic_frontier"],
+                    "cumulative_verified_state": verified,
+                    "programmatic_compact_state": compact_input(context),
+                }
+            admitted_heads, constraint_reasons = apply_runtime_prediction_constraints(heads, guard_input)
         except BaseException as exc:
             error = {"type": type(exc).__name__, "message": str(exc)}
             raise
@@ -768,7 +792,8 @@ class Qwen32BFrontierPredictor:
                     if key not in {"schema_version", "input_arm"}
                 }
                 row = {
-                    "schema_version": "qwen32b-frontier-predictor-audit/v2",
+                    "schema_version": "sempu.value-r5-audit/v1" if is_r5 else "qwen32b-frontier-predictor-audit/v2",
+                    "model": self.model,
                     "started": started,
                     "latency_seconds": round(time.perf_counter() - perf_started, 6),
                     "context": {
@@ -802,8 +827,8 @@ class Qwen32BFrontierPredictor:
                 width=min(context.maximum_width, 20) if parallel else None,
                 workload_level="medium",
                 model_version=self.model + VALUE_ONLY_MODEL_SUFFIX,
-                reason=raw_value["reason"],
-                input_version=INPUT_VERSION,
+                reason="" if is_r5 else raw_value["reason"],
+                input_version=r5.SCHEMA if is_r5 else INPUT_VERSION,
                 input_fingerprint=hashlib.sha256(input_json.encode("utf-8")).hexdigest(),
             )
         return PredictionV2(
@@ -819,3 +844,12 @@ class Qwen32BFrontierPredictor:
             input_version=INPUT_VERSION,
             input_fingerprint=hashlib.sha256(input_json.encode("utf-8")).hexdigest(),
         )
+
+
+class Qwen32BFrontierPredictor(QwenFrontierPredictor):
+    """Compatibility entry point for integrations explicitly using the V51 client."""
+
+    def __init__(self, *, model="Qwen3-32B", output_mode=None, **kwargs):
+        if output_mode is None:
+            output_mode = os.environ.get("SEMSERVE_QWEN_PREDICTOR_OUTPUT", VALUE_ONLY_OUTPUT_MODE)
+        super().__init__(model=model, output_mode=output_mode, **kwargs)

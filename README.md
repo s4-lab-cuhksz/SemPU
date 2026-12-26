@@ -31,6 +31,8 @@ The smoke run executes a shell tool and feeds its result into the next model tur
 
 ## Parallel-value model
 
+Native SemPU defaults to `Qwen3-8B-R5` (LoRA `checkpoint-105`) when using an online value predictor. [Serve the adapter](models/qwen3-8b-value#serving-r5) and configure `SEMPU_PREDICTOR_ENDPOINT`. The model returns a boolean. The runtime checks legality and chooses the allowed width. [Deployment](docs/deployment.md#native-parallel-execution) also covers the legacy V51 protocol.
+
 The [Qwen3-8B R5 parallel-value LoRA](models/qwen3-8b-value) includes the selected adapter and pinned base revision. The [R5 training artifact](training/value-r5) contains 448 training frontiers, 43 frozen validation records, the epoch schedule, and the paper's 31-frontier evaluation summary.
 
 ## Runtime modules

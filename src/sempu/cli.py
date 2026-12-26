@@ -639,14 +639,21 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main() -> None:
+    from sempu.middleend import r5
+
     parser = build_parser()
     parser.add_argument("--parallel-v2", choices=("off", "shadow", "active"), default="off")
     parser.add_argument("--parallel-v2-mock", type=Path, help="Explicit mock predictor rules JSON; not a trained MLP")
     parser.add_argument("--parallel-v2-heads-mock", type=Path, help="Three probability-head fixture using unified input; no trained model")
     parser.add_argument("--parallel-v2-resource-score", type=float, default=1.0)
     parser.add_argument("--parallel-v2-max-expansions", type=int, default=4)
-    parser.add_argument("--predictor-endpoint", default=os.getenv("SEMPU_PREDICTOR_ENDPOINT"), help="OpenAI-compatible value_v2 chat completions URL")
-    parser.add_argument("--predictor-model", default=os.getenv("SEMPU_PREDICTOR_MODEL", "Qwen3-32B"))
+    parser.add_argument("--predictor-endpoint", default=os.getenv("SEMPU_PREDICTOR_ENDPOINT"),
+                        help="OpenAI-compatible parallel-value chat completions URL")
+    parser.add_argument("--predictor-model", default=os.getenv("SEMPU_PREDICTOR_MODEL") or r5.MODEL,
+                        help=f"Served value model (default: {r5.MODEL})")
+    parser.add_argument("--predictor-protocol", choices=("r5", "value_v2"),
+                        default=os.getenv("SEMPU_PREDICTOR_PROTOCOL") or None,
+                        help="Default: r5 for Qwen3-8B-R5, value_v2 for legacy model IDs")
     args = parser.parse_args()
     if args.codex_shadow_predictor and args.execution_state_log is None:
         parser.error("--codex-shadow-predictor requires --execution-state-log")
@@ -709,10 +716,13 @@ def main() -> None:
         if args.predictor_endpoint and args.parallel_v2 != "off":
             if predictor_v2 is not None:
                 raise ValueError("choose a real predictor or a fixture")
-            from sempu.middleend.qwen_frontier_predictor import Qwen32BFrontierPredictor
-            predictor_v2 = Qwen32BFrontierPredictor(endpoint=args.predictor_endpoint,
-                model=args.predictor_model, api_key=os.getenv("SEMPU_PREDICTOR_API_KEY", ""),
-                portable_openai_compatible=True, output_mode="value_v2")
+            from sempu.middleend.qwen_frontier_predictor import QwenFrontierPredictor
+            predictor_v2 = QwenFrontierPredictor(
+                endpoint=args.predictor_endpoint, model=args.predictor_model,
+                task_model=args.model, task_thinking=os.getenv("SEMSERVE_GLM_REASONING_EFFORT") or "off",
+                api_key=os.getenv("SEMPU_PREDICTOR_API_KEY", ""),
+                portable_openai_compatible=True, output_mode=args.predictor_protocol,
+            )
         if args.parallel_v2 == "active" and predictor_v2 is None:
             raise ValueError("active mode requires --predictor-endpoint or an explicit test fixture")
         v2_controller = ControllerV2(

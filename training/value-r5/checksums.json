@@ -3,7 +3,7 @@
   "models/qwen3-8b-value/adapter_model.safetensors": "1168b889428cca809fd7eb075fd07485a2272fdbaff51bd0fc1590ea2ef6e1f7",
   "models/qwen3-8b-value/manifest.json": "97f220a2e2985a737c35749a7b9fe505755f16d59159527c89aea82048ae6d0b",
   "models/qwen3-8b-value/predict.py": "141f873bc8a60ef2cd137d5590cdeca3688d6245f58fd874afa5b31e00f00d82",
-  "models/qwen3-8b-value/README.md": "78bc0037b2a6e035b9f3f4c9f7798e8cb1b2750c3d43ecccb64ab3520b5a2e6c",
+  "models/qwen3-8b-value/README.md": "19ed263d47713b1539399a807d080142661b57eff547944f3747d3caecb3c4cc",
   "training/value-r5/data/annotations.jsonl": "bae7ac1476ee3e53803edb63c69d85267d2984ac186a0a329d476b5a0d0fd247",
   "training/value-r5/data/contrast_pairs.csv": "55e7814e8eb94a4ae762c4becac9570111bb8c11d9409e63e4af50fa40ead0cd",
   "training/value-r5/data/train.messages.jsonl": "a9edfbabceff8426b9699c120d3bc9f5abc664bef6e498a83b8e0899d1efbc05",
