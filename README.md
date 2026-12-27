@@ -2,9 +2,9 @@
 
 **[Quick start](#quick-start) · [DeepSeek Harness Desktop](#deepseek-harness-desktop) · [Supported hosts](#supported-hosts) · [Deployment](docs/deployment.md) · [Examples](examples/traces/u59/) · [Trace archive](https://github.com/s4-lab-cuhksz/SemPU-Traces) · [Contributing](CONTRIBUTING.md)**
 
-SemPU helps an LLM agent discover **semantic parallel units (SP units)** as a task unfolds. For example, once an interface is known, one SP unit can implement a feature while another writes its tests. The runtime checks evidence, dependencies and write permissions, launches compatible SP units in a wave, and returns their results to the main agent at Join.
+SemPU helps an LLM agent discover **semantic parallelism units (SP units)** as a task unfolds. For example, once an interface is known, one SP unit can implement a feature while another writes its tests. The runtime checks evidence, dependencies and write permissions, launches compatible SP units in a wave, and returns their results to the main agent at Join.
 
-**Paper** · *SemPU: Discovering Semantic Parallel Units in LLM Agent Execution*<br>
+**Paper** · *SemPU: A Just-in-Time Compiler for Fine-Grained Semantic Parallelism in LLM Agents*<br>
 Yaohua Xi, Haotian Zhu, and Minchen Yu · [BibTeX](#citation)
 
 The native runtime and all host integrations are available on `main`. Start with the [desktop plugin](#deepseek-harness-desktop) to use DeepSeek Harness, or run the standalone agent below.
@@ -87,7 +87,7 @@ If you use SemPU in your research, please cite our paper.
 
 ```bibtex
 @unpublished{xi2026sempu,
-  title  = {{SemPU}: Discovering Semantic Parallel Units in {LLM} Agent Execution},
+  title  = {{SemPU}: A Just-in-Time Compiler for Fine-Grained Semantic Parallelism in {LLM} Agents},
   author = {Xi, Yaohua and Zhu, Haotian and Yu, Minchen},
   year   = {2026},
   note   = {Manuscript},
